@@ -57,8 +57,8 @@ public class UpdateBlockPacket extends DataPacket {
                 return;
             }
             if(this.protocol <= ProtocolInfo.v_0_14_3 && this.protocol > ProtocolInfo.v_0_10_0){
-                this.putInt(this.records.length);
-                //this.putInt(1);
+                //this.putInt(this.records.length);
+                this.putInt(1);
             }
             this.putInt(x);
             this.putInt(z);

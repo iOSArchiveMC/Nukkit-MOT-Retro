@@ -6633,41 +6633,42 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 if (!this.spawned || !this.isAlive()) {
                     break;
                 }
-                this.craftingType = CRAFTING_SMALL;
 
-                Vector3 vector = new Vector3(((RemoveBlockPacket) packet).x, ((RemoveBlockPacket) packet).y, ((RemoveBlockPacket) packet).z);
+                this.resetCraftingGridType();
 
-                Item item;
+                PlayerInventory inventory = this.getInventory();
+                Item i = inventory.getItemInHand();
 
-                if (this.isCreative()) {
-                    item = this.inventory.getItemInHand();
-                } else {
-                    item = this.inventory.getItemInHand();
-                }
+                Item oldItem = i.clone();
 
-                Item oldItem = item.clone();
+                BlockVector3 blockVector = new BlockVector3(((RemoveBlockPacket) packet).x, ((RemoveBlockPacket) packet).y, ((RemoveBlockPacket) packet).z);
 
-                if (this.canInteract(vector.add(0.5, 0.5, 0.5), this.isCreative() ? 13 : 7) && (item = this.level.useBreakOn(vector, item, this, true)) != null) {
-                    if (this.isSurvival()) {
-                        this.getFoodData().updateFoodExpLevel(0.025);
-                        if (!item.deepEquals(oldItem) || item.getCount() != oldItem.getCount()) {
-                            this.inventory.setItemInHand(item);
-                            this.inventory.sendHeldItem(this.hasSpawned.values());
+                if (this.canInteract(blockVector.add(0.5, 0.5, 0.5), this.isCreative() ? 13 : 7) && (i = this.level.useBreakOn(blockVector.asVector3(), this.getHorizontalFacing(), i, this, true)) != null) {
+                    if (this.isSurvival() || this.isAdventure()) {
+                        this.getFoodData().updateFoodExpLevel(0.005);
+                        if (!i.equals(oldItem) || i.getCount() != oldItem.getCount()) {
+                            if (oldItem.getId() == i.getId() || i.getId() == 0) {
+                                inventory.setItemInHand(i);
+                            } else {
+                                log.debug("Tried to set item " + i.getId() + " but " + playerHandle.getUsername() + " had item " + oldItem.getId() + " in their hand slot");
+                            }
+                            inventory.sendHeldItem(this.getViewers().values());
                         }
                     }
                     break;
                 }
 
-                this.inventory.sendContents(this);
-                Block target = this.level.getBlock(vector);
-                BlockEntity blockEntity = this.level.getBlockEntity(vector);
+                inventory.sendContents(this);
+                inventory.sendHeldItem(this);
 
-                this.level.sendBlocks(new Player[]{this}, new Block[]{target}, UpdateBlockPacket.FLAG_ALL_PRIORITY);
+                if (blockVector.distanceSquared(this) < 10000) {
+                    Block target = this.level.getBlock(blockVector.asVector3());
+                    this.level.sendBlocks(new Player[]{this}, new Block[]{target}, UpdateBlockPacket.FLAG_ALL_PRIORITY);
 
-                this.inventory.sendHeldItem(this);
-
-                if (blockEntity instanceof BlockEntitySpawnable) {
-                    ((BlockEntitySpawnable) blockEntity).spawnTo(this);
+                    BlockEntity blockEntity = this.level.getBlockEntity(blockVector.asVector3());
+                    if (blockEntity instanceof BlockEntitySpawnable) {
+                        ((BlockEntitySpawnable) blockEntity).spawnTo(this);
+                    }
                 }
             }
 
@@ -6676,111 +6677,167 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             }
 
             case "InteractPacket" -> {
+                InteractPacket pk = (InteractPacket) packet;
                 if (!this.spawned || !this.isAlive()) {
                     break;
                 }
 
-                this.craftingType = CRAFTING_SMALL;
-                Entity targetEntity = this.level.getEntity(((InteractPacket) packet).target);
+                this.resetCraftingGridType();
 
-                if (targetEntity != null && this.isAlive() && targetEntity.isAlive()) {
-                    boolean cancelled = this.getGamemode() == Player.VIEW;
+                if (pk.target == 0 && pk.action == InteractPacket.ACTION_MOUSEOVER) {
+                    this.setButtonText("");
+                    break;
+                }
 
-                    if (!cancelled && (targetEntity instanceof Player) && !this.level.getGameRules().getBoolean(GameRule.PVP)) {
-                        cancelled = true;
-                    }
+                Entity targetEntity = pk.target == this.getId() ? this : this.level.getEntity(pk.target);
 
-                    if (targetEntity instanceof EntityItem || targetEntity instanceof EntityArrow) {
-                        this.kick("Attempting to attack an invalid entity");
-                        this.server.getLogger().warning(this.getServer().getLanguage().translateString("nukkit.player.invalidEntity", this.getName()));
+                if (pk.action != InteractPacket.ACTION_OPEN_INVENTORY && (targetEntity == null || !this.isAlive() || !targetEntity.isAlive())) {
+                    break;
+                }
+
+                if (pk.action != InteractPacket.ACTION_OPEN_INVENTORY && (targetEntity instanceof EntityItem || targetEntity instanceof EntityArrow || targetEntity instanceof EntityXPOrb)) {
+                    this.getServer().getLogger().warning(this.getServer().getLanguage().translateString("nukkit.player.invalidEntity", this.getName()));
+                    break;
+                }
+
+                switch (pk.action) {
+                    case InteractPacket.ACTION_MOUSEOVER:
+                        String buttonText = "";
+                        if (targetEntity instanceof EntityInteractable) {
+                            buttonText = ((EntityInteractable) targetEntity).getInteractButtonText(this);
+                            if (buttonText == null) {
+                                buttonText = "";
+                            }
+                        }
+                        this.setButtonText(buttonText);
+                        this.getServer().getPluginManager().callEvent(new PlayerMouseOverEntityEvent(this, targetEntity));
                         break;
-                    }
-
-                    if (!this.canInteract(targetEntity, isCreative() ? 8 : 5)) {
-                        cancelled = true;
+                    case InteractPacket.ACTION_VEHICLE_EXIT:
+                        if (!(targetEntity instanceof EntityRideable) || this.riding != targetEntity) {
+                            return;
+                        }
+                        ((EntityRideable) this.riding).dismountEntity(this);
                         break;
-                    } else if (targetEntity instanceof Player) {
-                        if ((((Player) targetEntity).getGamemode() & 0x01) > 0) {
-                            break;
-                        } else if (!this.server.getPropertyBoolean("pvp")/* || this.server.getDifficulty() == 0*/) {
-                            cancelled = true;
+                    case InteractPacket.ACTION_LEFT_CLICK:
+                        if (targetEntity.getId() == this.getId()) {
+                            this.kick(PlayerKickEvent.Reason.INVALID_PVP, "Tried to attack invalid player");
                             break;
                         }
-                    } else if (targetEntity instanceof EntityVehicle) {
-                        // 先不处理
-                    }
 
-                    Item item = this.inventory.getItemInHand();
-                    float itemDamage = item.getAttackDamage();
-                    Enchantment[] enchantments = item.getEnchantments();
+                        if (this.distanceSquared(targetEntity) > (this.isCreative() ? 64 : 25)) { // 8^2=64, 5^2=25
+                            break;
+                        }
 
-                    // 计算附魔附加的伤害
-                    for (Enchantment enchantment : enchantments ) {
-                        itemDamage += (float) enchantment.getDamageBonus(targetEntity, this);
-                    }
-
-                    Map<DamageModifier, Float> damage = new EnumMap<>(DamageModifier.class);
-                    damage.put(DamageModifier.BASE, itemDamage);
-
-                    // 计算击退附魔增加的kb
-                    float knockBack = 0.4f;
-                    Enchantment knockBackEnchantment = item.getEnchantment(Enchantment.ID_KNOCKBACK);
-                    if (knockBackEnchantment != null) {
-                        knockBack += knockBackEnchantment.getLevel() * 0.1f;
-                    }
-
-
-                    EntityDamageByEntityEvent entityDamageByEntityEvent = new EntityDamageByEntityEvent(this, targetEntity, DamageCause.ENTITY_ATTACK, damage, knockBack, enchantments);
-                    entityDamageByEntityEvent.setBreakShield(item.canBreakShield());
-                    if (this.isSpectator()) entityDamageByEntityEvent.setCancelled();
-                    if ((targetEntity instanceof Player) && !this.level.getGameRules().getBoolean(GameRule.PVP)) {
-                        entityDamageByEntityEvent.setCancelled();
-                    }
-
-                    if (!targetEntity.attack(entityDamageByEntityEvent)) {
-                        if(this.protocol <= ProtocolInfo.v_0_15_10){
-                            if (entityDamageByEntityEvent.isCancelled()) {
-                                if (item.isTool() && this.isSurvival()) {
-                                    this.inventory.sendContents(this);
-                                }
+                        if (targetEntity instanceof Player) {
+                            if ((((Player) targetEntity).gamemode & 0x01) > 0) {
                                 break;
                             }
-                        }else{
-                            if (item.isTool() && !this.isCreative()) {
-                                this.inventory.sendContents(this);
+                            if (!this.getServer().pvpEnabled) {
+                                break;
                             }
                         }
-                        break;
-                    }
 
-                    // 处理附魔带来的效果: 火焰...
-                    for (Enchantment enchantment : item.getEnchantments()) {
-                        enchantment.doPostAttack(this, targetEntity);
-                    }
+                        this.breakingBlock = null;
+                        this.setUsingItem(false);
 
-                    if(this.protocol <= ProtocolInfo.v_0_15_10){
-                        if (item.isTool() && this.isSurvival()) {
-                            if (item.useOn(targetEntity) && item.getDamage() >= item.getMaxDurability()) {
-                                this.inventory.setItemInHand(new ItemBlock(new BlockAir()));
-                            } else {
-                                this.inventory.setItemInHand(item);
-                            }
+                        Item item = this.getInventory().getItemInHand();
+
+                        Enchantment[] enchantments = item.getEnchantments();
+
+                        float itemDamage = item.getAttackDamage(this);
+                        for (Enchantment enchantment : enchantments) {
+                            itemDamage += enchantment.getDamageBonus(targetEntity, this);
                         }
-                    }else{
+
+                        Map<DamageModifier, Float> damage = new EnumMap<>(DamageModifier.class);
+                        damage.put(DamageModifier.BASE, itemDamage);
+
+                        float knockBack = 0.4f;
+                        Enchantment knockBackEnchantment = item.getEnchantment(Enchantment.ID_KNOCKBACK);
+                        if (knockBackEnchantment != null) {
+                            knockBack += knockBackEnchantment.getLevel() * 0.1f;
+                        }
+
+                        EntityDamageByEntityEvent entityDamageByEntityEvent = new EntityDamageByEntityEvent(this, targetEntity, DamageCause.ENTITY_ATTACK, damage, knockBack, enchantments);
+                        entityDamageByEntityEvent.setBreakShield(item.canBreakShield());
+                        if (this.isSpectator()) entityDamageByEntityEvent.setCancelled();
+                        if ((targetEntity instanceof Player) && !this.level.getGameRules().getBoolean(GameRule.PVP)) {
+                            entityDamageByEntityEvent.setCancelled();
+                        }
+
+                        if (!targetEntity.attack(entityDamageByEntityEvent)) {
+                            if(this.protocol <= ProtocolInfo.v_0_15_10){
+                                if (entityDamageByEntityEvent.isCancelled()) {
+                                    if (item.isTool() && this.isSurvival()) {
+                                        this.getInventory().sendContents(this);
+                                    }
+                                    break;
+                                }
+                            }else if (item.isTool() && !this.isCreative()) {
+                                this.getInventory().sendContents(this);
+                            }
+                            break;
+                        }
+
+                        for (Enchantment enchantment : item.getEnchantments()) {
+                            enchantment.doPostAttack(this, targetEntity);
+                        }
+
                         if (item.isTool() && !this.isCreative()) {
                             if (item.useOn(targetEntity) && item.getDamage() >= item.getMaxDurability()) {
-                                level.addSoundToViewers(this, Sound.RANDOM_BREAK);
-                                level.addParticle(new ItemBreakParticle(this, item));
-                                this.inventory.setItemInHand(Item.get(0));
+                                this.level.addSoundToViewers(this, Sound.RANDOM_BREAK);
+                                this.level.addParticle(new ItemBreakParticle(this, item));
+                                this.getInventory().setItemInHand(Item.get(0));
                             } else {
-                                if (item.getId() == 0 || this.inventory.getItemInHandFast().getId() == item.getId()) {
-                                    this.inventory.setItemInHand(item);
+                                if (item.getId() == 0 || this.getInventory().getItemInHandFast().getId() == item.getId()) {
+                                    this.getInventory().setItemInHand(item);
                                 } else {
-                                    server.getLogger().debug("Tried to set item " + item.getId() + " but " + this.username + " had item " + this.inventory.getItemInHandFast().getId() + " in their hand slot");
+                                    this.getServer().getLogger().debug("Tried to set item " + item.getId() + " but " + this.getName() + " had item " + this.getInventory().getItemInHandFast().getId() + " in their hand slot");
                                 }
                             }
                         }
-                    }
+                        break;
+                    case InteractPacket.ACTION_RIGHT_CLICK:
+                        if (this.distanceSquared(targetEntity) > 256) {
+                            this.getServer().getLogger().debug(this.getName() + ": target entity is too far away");
+                            return;
+                        }
+
+                        this.breakingBlock = null;
+                        this.setUsingItem(false);
+
+                        Item itemHeld = this.getInventory().getItemInHand();
+
+                        PlayerInteractEntityEvent playerInteractEntityEvent = new PlayerInteractEntityEvent(this, targetEntity, itemHeld, new Vector3(0, 0, 0));
+                        if (this.isSpectator()) playerInteractEntityEvent.setCancelled();
+                        this.getServer().getPluginManager().callEvent(playerInteractEntityEvent);
+
+                        if (playerInteractEntityEvent.isCancelled()) {
+                            break;
+                        }
+
+                        if (targetEntity.onInteract(this, itemHeld, new Vector3(0, 0, 0)) && (this.isSurvival() || this.isAdventure())) {
+                            if (itemHeld.isTool()) {
+                                if (itemHeld.useOn(targetEntity) && itemHeld.getDamage() >= itemHeld.getMaxDurability()) {
+                                    this.level.addSoundToViewers(this, Sound.RANDOM_BREAK);
+                                    this.level.addParticle(new ItemBreakParticle(this, itemHeld));
+                                    itemHeld = new ItemBlock(Block.get(BlockID.AIR));
+                                }
+                            } else {
+                                if (itemHeld.count > 1) {
+                                    itemHeld.count--;
+                                } else {
+                                    itemHeld = new ItemBlock(Block.get(BlockID.AIR));
+                                }
+                            }
+
+                            if (itemHeld.getId() == 0 || this.getInventory().getItemInHandFast().getId() == itemHeld.getId()) {
+                                this.getInventory().setItemInHand(itemHeld);
+                            } else {
+                                this.getServer().getLogger().debug("Tried to set item " + itemHeld.getId() + " but " + this.getName() + " had item " + this.getInventory().getItemInHandFast().getId() + " in their hand slot");
+                            }
+                        }
+                        break;
                 }
             }
 

@@ -104,7 +104,7 @@ public class RakNetPlayerSession extends SimpleChannelInboundHandler<RakMessage>
 
         short packetId = buffer.readUnsignedByte();
 
-        if(Server.getInstance().minimumProtocol <= ProtocolInfo.v1_2_0) {
+        if(Server.getInstance().minimumProtocol < ProtocolInfo.v1_1_0) {
             // Under 0.14
             // 不过有点问题，0.11以下版本中有一个packet是0x8e开头的，需要进行对应区分
             if ((byte) (packetId & 0xff) != (byte) 0x8e && (byte) (packetId & 0xff) != (byte) 0xfe) {
@@ -231,83 +231,85 @@ public class RakNetPlayerSession extends SimpleChannelInboundHandler<RakMessage>
             byte[] packetBuffer;
 
             // 玩家确认协议号后, 将根据协议号直接采用相应逻辑处理
-            if(this.player != null && this.player.confirmProtocol){
-                if(this.player.protocol < ProtocolInfo.v1_1_0){
-                    packetBuffer = new byte[buffer.readableBytes()];
-                    buffer.readBytes(packetBuffer);
-                    // 0.15
-                    DataPacket pk = this.server.getNetwork().getPacket((byte) (packetBuffer[0] & 0xff), this.player.protocol);
-                    if(pk != null){
-                        pk.protocol = this.player.protocol;
-                        pk.setBuffer(packetBuffer, 1);
-                        pk.decode();
-                        this.player.handleDataPacket(pk);
-                    }
-                    return;
-                }else{
-
-                }
-            }else{
-                byte oldPacketId = (byte) (buffer.getUnsignedByte(1) & 0xff);
-                // 0.15 - 0.16 第一个数据包直接发送BatchPacket或LoginPacket
-                if(oldPacketId == ProtocolInfo.oldProtocolInfo.get(ProtocolInfo.v_0_15_10).get(LoginPacket.class)){
-                    packetBuffer = new byte[buffer.readableBytes()];
-                    buffer.readBytes(packetBuffer);
-                    LoginPacket pk = new LoginPacket();
-                    if(this.player!= null && this.player.confirmProtocol){
-                        pk.protocol = this.player.protocol;
-                    }else{
-                        pk.protocol = ProtocolInfo.v_0_15_10;
-                    }
-                    pk.setBuffer(packetBuffer, 1);
-                    pk.decode();
-                    this.inbound.offer(pk);
-                    return;
-                }else if(oldPacketId == ProtocolInfo.oldProtocolInfo.get(ProtocolInfo.v_0_15_10).get(BatchPacket.class)){
-                    packetBuffer = new byte[buffer.readableBytes()];
-                    buffer.markReaderIndex();
-                    buffer.readBytes(packetBuffer);
-                    BatchPacket pk = new BatchPacket();
-                    pk.setBuffer(packetBuffer, 1);
-                    int datasize = pk.getInt();
-                    int offset = pk.getOffset();
-                    int diff = pk.getBuffer().length - offset;
-                    if( datasize == diff ){  // 0.15 包长度固定 4 字节
-                        if (this.player != null && this.player.confirmProtocol) {
+            if(Server.getInstance().minimumProtocol < ProtocolInfo.v1_1_0) {
+                if(this.player != null && this.player.confirmProtocol){
+                    if(this.player.protocol < ProtocolInfo.v1_1_0){
+                        packetBuffer = new byte[buffer.readableBytes()];
+                        buffer.readBytes(packetBuffer);
+                        // 0.15
+                        DataPacket pk = this.server.getNetwork().getPacket((byte) (packetBuffer[0] & 0xff), this.player.protocol);
+                        if(pk != null){
                             pk.protocol = this.player.protocol;
-                        } else {
-                            pk.protocol = ProtocolInfo.v_0_15_10;
-                        }
-                        log.info("收到: " + pk.getName() + "-id: 0x" + Integer.toHexString(pk.pid() & 0xff));
-                        pk.setBuffer(packetBuffer, 1);
-                        pk.decode();
-                        List<DataPacket> packets = this.server.getNetwork().processBatch(pk, this.player);
-                        if (packets != null && packets.size() > 0) {
-                            for (DataPacket p1 : packets) {
-                                inbound.offer(p1);
-                            }
-                            return;
-                        }else if(packets == null){
-                            buffer.resetReaderIndex();
-                        }else{
-                            return;
-                        }
-                    }else{
-                        if (this.player != null && this.player.confirmProtocol) {
-                            pk.protocol = this.player.protocol;
-                        } else {
-                            pk.protocol = ProtocolInfo.v_0_16_0;
-                        }
-                        log.info("收到: " + pk.getName() + "-id: 0x" + Integer.toHexString(pk.pid() & 0xff));
-                        pk.setBuffer(packetBuffer, 1);
-                        pk.decode();
-                        List<DataPacket> packets = this.server.getNetwork().processBatch(pk, this.player);
-                        if (packets != null && packets.size() > 0) {
-                            for (DataPacket p1 : packets) {
-                                inbound.offer(p1);
-                            }
+                            pk.setBuffer(packetBuffer, 1);
+                            pk.decode();
+                            this.player.handleDataPacket(pk);
                         }
                         return;
+                    }else{
+
+                    }
+                }else{
+                    byte oldPacketId = (byte) (buffer.getUnsignedByte(1) & 0xff);
+                    // 0.15 - 0.16 第一个数据包直接发送BatchPacket或LoginPacket
+                    if(oldPacketId == ProtocolInfo.oldProtocolInfo.get(ProtocolInfo.v_0_15_10).get(LoginPacket.class)){
+                        packetBuffer = new byte[buffer.readableBytes()];
+                        buffer.readBytes(packetBuffer);
+                        LoginPacket pk = new LoginPacket();
+                        if(this.player!= null && this.player.confirmProtocol){
+                            pk.protocol = this.player.protocol;
+                        }else{
+                            pk.protocol = ProtocolInfo.v_0_15_10;
+                        }
+                        pk.setBuffer(packetBuffer, 1);
+                        pk.decode();
+                        this.inbound.offer(pk);
+                        return;
+                    }else if(oldPacketId == ProtocolInfo.oldProtocolInfo.get(ProtocolInfo.v_0_15_10).get(BatchPacket.class)){
+                        packetBuffer = new byte[buffer.readableBytes()];
+                        buffer.markReaderIndex();
+                        buffer.readBytes(packetBuffer);
+                        BatchPacket pk = new BatchPacket();
+                        pk.setBuffer(packetBuffer, 1);
+                        int datasize = pk.getInt();
+                        int offset = pk.getOffset();
+                        int diff = pk.getBuffer().length - offset;
+                        if( datasize == diff ){  // 0.15 包长度固定 4 字节
+                            if (this.player != null && this.player.confirmProtocol) {
+                                pk.protocol = this.player.protocol;
+                            } else {
+                                pk.protocol = ProtocolInfo.v_0_15_10;
+                            }
+                            log.info("收到: " + pk.getName() + "-id: 0x" + Integer.toHexString(pk.pid() & 0xff));
+                            pk.setBuffer(packetBuffer, 1);
+                            pk.decode();
+                            List<DataPacket> packets = this.server.getNetwork().processBatch(pk, this.player);
+                            if (packets != null && packets.size() > 0) {
+                                for (DataPacket p1 : packets) {
+                                    inbound.offer(p1);
+                                }
+                                return;
+                            }else if(packets == null){
+                                buffer.resetReaderIndex();
+                            }else{
+                                return;
+                            }
+                        }else{
+                            if (this.player != null && this.player.confirmProtocol) {
+                                pk.protocol = this.player.protocol;
+                            } else {
+                                pk.protocol = ProtocolInfo.v_0_16_0;
+                            }
+                            log.info("收到: " + pk.getName() + "-id: 0x" + Integer.toHexString(pk.pid() & 0xff));
+                            pk.setBuffer(packetBuffer, 1);
+                            pk.decode();
+                            List<DataPacket> packets = this.server.getNetwork().processBatch(pk, this.player);
+                            if (packets != null && packets.size() > 0) {
+                                for (DataPacket p1 : packets) {
+                                    inbound.offer(p1);
+                                }
+                            }
+                            return;
+                        }
                     }
                 }
             }

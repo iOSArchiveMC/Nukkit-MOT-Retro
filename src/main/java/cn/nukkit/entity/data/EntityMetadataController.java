@@ -145,9 +145,9 @@ public class EntityMetadataController {
                     default:
                         break;
                 }
-                if(highId >= Entity.DATA_FLAG_ONFIRE && highId <= Entity.DATA_FLAG_WALLCLIMBING){
-                    return highId;
-                }
+//                if(highId >= Entity.DATA_FLAG_ONFIRE && highId <= Entity.DATA_FLAG_WALLCLIMBING){
+//                    return highId;
+//                }
             }else if(highPropertyId == Entity.DATA_PLAYER_FLAGS){
                 switch (highId){
                     case EntityHuman.DATA_PLAYER_BED_POSITION:

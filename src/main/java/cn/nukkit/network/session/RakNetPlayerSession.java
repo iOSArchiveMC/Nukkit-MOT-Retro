@@ -282,7 +282,7 @@ public class RakNetPlayerSession extends SimpleChannelInboundHandler<RakMessage>
                             log.info("收到: " + pk.getName() + "-id: 0x" + Integer.toHexString(pk.pid() & 0xff));
                             pk.setBuffer(packetBuffer, 1);
                             pk.decode();
-                            List<DataPacket> packets = this.server.getNetwork().processBatch(pk, this.player);
+                            List<DataPacket> packets = this.server.getNetwork().processBatch(pk, null);
                             if (packets != null && packets.size() > 0) {
                                 for (DataPacket p1 : packets) {
                                     inbound.offer(p1);

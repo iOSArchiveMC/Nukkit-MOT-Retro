@@ -307,8 +307,12 @@ public class RakNetPlayerSession extends SimpleChannelInboundHandler<RakMessage>
                                 for (DataPacket p1 : packets) {
                                     inbound.offer(p1);
                                 }
+                                return;
+                            }else if(packets == null){
+                                buffer.resetReaderIndex();
+                            }else{
+                                return;
                             }
-                            return;
                         }
                     }
                 }

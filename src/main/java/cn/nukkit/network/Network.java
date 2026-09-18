@@ -440,7 +440,7 @@ public class Network {
         try {
             data = Zlib.inflate(packet.payload, 64 * 1024 * 1024);
         } catch (Exception e) {
-            Server.getInstance().getLogger().logException(e);
+            // Server.getInstance().getLogger().logException(e); //TODO:: Detect the zlib before trying to infalte it
             return null;
         }
 

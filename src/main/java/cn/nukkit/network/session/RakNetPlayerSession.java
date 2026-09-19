@@ -104,7 +104,8 @@ public class RakNetPlayerSession extends SimpleChannelInboundHandler<RakMessage>
 
         short packetId = buffer.readUnsignedByte();
 
-        if(Server.getInstance().minimumProtocol < ProtocolInfo.v1_1_0) {
+        if(Server.getInstance().minimumProtocol < ProtocolInfo.v1_1_0 && this.channel.config().getProtocolVersion() < 8) {
+            int protocols = this.channel.config().getProtocolVersion();
             // Under 0.14
             // 不过有点问题，0.11以下版本中有一个packet是0x8e开头的，需要进行对应区分
             if ((byte) (packetId & 0xff) != (byte) 0x8e && (byte) (packetId & 0xff) != (byte) 0xfe) {
@@ -231,7 +232,7 @@ public class RakNetPlayerSession extends SimpleChannelInboundHandler<RakMessage>
             byte[] packetBuffer;
 
             // 玩家确认协议号后, 将根据协议号直接采用相应逻辑处理
-            if(Server.getInstance().minimumProtocol < ProtocolInfo.v1_1_0) {
+            if(Server.getInstance().minimumProtocol < ProtocolInfo.v1_1_0 && this.channel.config().getProtocolVersion() < 8) {
                 if(this.player != null && this.player.confirmProtocol){
                     if(this.player.protocol < ProtocolInfo.v1_1_0){
                         packetBuffer = new byte[buffer.readableBytes()];

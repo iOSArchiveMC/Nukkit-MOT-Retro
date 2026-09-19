@@ -1246,17 +1246,19 @@ public class BinaryStream {
         if (item == null || item.getId() == 0) {
             if(protocolId > ProtocolInfo.v_0_10_0){
                 this.putShort(0);
+                if(protocolId <= ProtocolInfo.v_0_11_0){
+                    this.putByte(0);
+                    this.putShort(0);
+                }
                 return;
             }
         }
 
         this.putShort(item.getId());
         this.putByte((byte) (item.getCount() & 0xff));
+        this.putShort(!item.hasMeta() ? -1 : item.getDamage());
         if(protocolId <= ProtocolInfo.v_0_11_0){
-            this.putShort(item.getDamage());
             return;
-        }else{
-            this.putShort(!item.hasMeta() ? -1 : item.getDamage());
         }
 
         byte[] nbt = item.getCompoundTag();

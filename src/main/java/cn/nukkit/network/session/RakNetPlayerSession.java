@@ -106,82 +106,84 @@ public class RakNetPlayerSession extends SimpleChannelInboundHandler<RakMessage>
 
         if(Server.getInstance().minimumProtocol < ProtocolInfo.v1_1_0 && this.channel.config().getProtocolVersion() < 8) {
             // Under 0.14
-            // 不过有点问题，0.11以下版本中有一个packet是0x8e开头的，需要进行对应区分
+            // 不过有点问题，0.11以下版本中有一个packet是0x8e开头的，需要进行对应区分,现在无需了
             if ((byte) (packetId & 0xff) != (byte) 0x8e && (byte) (packetId & 0xff) != (byte) 0xfe) {
-                if ((byte) (packetId & 0xff) == ProtocolInfo.oldProtocolInfo.get(ProtocolInfo.v_0_11_0).get(BatchPacket.class)) {
-                    //log.info("0.11 数据包...");
+                if (Server.getInstance().minimumProtocol <= ProtocolInfo.v_0_11_0 && this.channel.config().getProtocolVersion() < 7){
+                    if ((byte) (packetId & 0xff) == ProtocolInfo.oldProtocolInfo.get(ProtocolInfo.v_0_11_0).get(BatchPacket.class)) {
+                        //log.info("0.11 数据包...");
 
-                    DataPacket pk = this.server.getNetwork().getPacket((byte) (packetId & 0xff), ProtocolInfo.v_0_11_0); // 0.11.0 数据包获取
-                    byte[] packetBuffer = new byte[buffer.readableBytes()];
-                    buffer.readBytes(packetBuffer);
-                    pk.protocol = ProtocolInfo.v_0_11_0;
-                    packetBuffer = Binary.appendBytes((byte) (packetId & 0xff), packetBuffer);
-                    pk.setBuffer(packetBuffer, 1);
-                    pk.decode();
-                    this.inbound.offer(pk);
-                    // 不能直接调用this.player, 因为player可能尚未创建出来
-                    // this.player.handleDataPacket(pk);
-                    return;
-                } else if ((byte) (packetId & 0xff) == ProtocolInfo.oldProtocolInfo.get(ProtocolInfo.v_0_10_0).get(LoginPacket.class)) {
-                    //log.info("0.10 数据包...");
-
-                    DataPacket pk = this.server.getNetwork().getPacket((byte) (packetId & 0xff), ProtocolInfo.v_0_10_0); // 0.10.0 数据包获取
-                    byte[] packetBuffer = new byte[buffer.readableBytes()];
-                    buffer.readBytes(packetBuffer);
-                    pk.protocol = ProtocolInfo.v_0_10_0;
-                    packetBuffer = Binary.appendBytes((byte) (packetId & 0xff), packetBuffer);
-                    pk.setBuffer(packetBuffer, 1);
-                    pk.decode();
-                    this.inbound.offer(pk);
-                    // 不能直接调用this.player, 因为player可能尚未创建出来
-                    // this.player.handleDataPacket(pk);
-                    return;
-                } else if (this.player != null && this.player.confirmProtocol && this.player.protocol <= ProtocolInfo.v_0_11_0) {
-                    //log.info("0.11 数据包...");
-                    byte[] packetBuffer = new byte[buffer.readableBytes()];
-                    buffer.readBytes(packetBuffer);
-
-                    DataPacket pk;
-                    if (this.player.protocol >= ProtocolInfo.v_0_11_0) {
-                        pk = this.server.getNetwork().getPacket((byte) (packetId & 0xff), ProtocolInfo.v_0_11_0);
-                    } else {
-                        pk = this.server.getNetwork().getPacket((byte) (packetId & 0xff), ProtocolInfo.v_0_10_0);
-                    }
-                    if (pk != null) {
-                        if (this.player != null && this.player.confirmProtocol) {
-                            pk.protocol = this.player.protocol;
-                        } else {
-                            pk.protocol = ProtocolInfo.v_0_11_0;
-                        }
+                        DataPacket pk = this.server.getNetwork().getPacket((byte) (packetId & 0xff), ProtocolInfo.v_0_11_0); // 0.11.0 数据包获取
+                        byte[] packetBuffer = new byte[buffer.readableBytes()];
+                        buffer.readBytes(packetBuffer);
+                        pk.protocol = ProtocolInfo.v_0_11_0;
                         packetBuffer = Binary.appendBytes((byte) (packetId & 0xff), packetBuffer);
                         pk.setBuffer(packetBuffer, 1);
                         pk.decode();
                         this.inbound.offer(pk);
                         // 不能直接调用this.player, 因为player可能尚未创建出来
                         // this.player.handleDataPacket(pk);
-                    }
-                    return;
-                } else {
-                    //log.info("0.12 数据包...");
-                    byte[] packetBuffer = new byte[buffer.readableBytes()];
-                    buffer.readBytes(packetBuffer);
+                        return;
+                    } else if ((byte) (packetId & 0xff) == ProtocolInfo.oldProtocolInfo.get(ProtocolInfo.v_0_10_0).get(LoginPacket.class)) {
+                        //log.info("0.10 数据包...");
 
-                    DataPacket pk = this.server.getNetwork().getPacket((byte) (packetId & 0xff), ProtocolInfo.v_0_14_3); //0.12.1 和 0.13.1 的 pid 和 0.14.3 类似
-                    if (pk != null) {
-                        if (this.player != null && this.player.confirmProtocol) {
-                            pk.protocol = this.player.protocol;
-                        } else {
-                            pk.protocol = ProtocolInfo.v_0_12_1;
-                        }
+                        DataPacket pk = this.server.getNetwork().getPacket((byte) (packetId & 0xff), ProtocolInfo.v_0_10_0); // 0.10.0 数据包获取
+                        byte[] packetBuffer = new byte[buffer.readableBytes()];
+                        buffer.readBytes(packetBuffer);
+                        pk.protocol = ProtocolInfo.v_0_10_0;
                         packetBuffer = Binary.appendBytes((byte) (packetId & 0xff), packetBuffer);
                         pk.setBuffer(packetBuffer, 1);
                         pk.decode();
                         this.inbound.offer(pk);
                         // 不能直接调用this.player, 因为player可能尚未创建出来
                         // this.player.handleDataPacket(pk);
+                        return;
+                    } else if (this.player != null && this.player.confirmProtocol && this.player.protocol <= ProtocolInfo.v_0_11_0) {
+                        //log.info("0.11 数据包...");
+                        byte[] packetBuffer = new byte[buffer.readableBytes()];
+                        buffer.readBytes(packetBuffer);
+
+                        DataPacket pk;
+                        if (this.player.protocol >= ProtocolInfo.v_0_11_0) {
+                            pk = this.server.getNetwork().getPacket((byte) (packetId & 0xff), ProtocolInfo.v_0_11_0);
+                        } else {
+                            pk = this.server.getNetwork().getPacket((byte) (packetId & 0xff), ProtocolInfo.v_0_10_0);
+                        }
+                        if (pk != null) {
+                            if (this.player != null && this.player.confirmProtocol) {
+                                pk.protocol = this.player.protocol;
+                            } else {
+                                pk.protocol = ProtocolInfo.v_0_11_0;
+                            }
+                            packetBuffer = Binary.appendBytes((byte) (packetId & 0xff), packetBuffer);
+                            pk.setBuffer(packetBuffer, 1);
+                            pk.decode();
+                            this.inbound.offer(pk);
+                            // 不能直接调用this.player, 因为player可能尚未创建出来
+                            // this.player.handleDataPacket(pk);
+                        }
+                        return;
                     }
-                    return;
                 }
+
+                //log.info("0.12 数据包...");
+                byte[] packetBuffer = new byte[buffer.readableBytes()];
+                buffer.readBytes(packetBuffer);
+
+                DataPacket pk = this.server.getNetwork().getPacket((byte) (packetId & 0xff), ProtocolInfo.v_0_14_3); //0.12.1 和 0.13.1 的 pid 和 0.14.3 类似
+                if (pk != null) {
+                    if (this.player != null && this.player.confirmProtocol) {
+                        pk.protocol = this.player.protocol;
+                    } else {
+                        pk.protocol = ProtocolInfo.v_0_12_1;
+                    }
+                    packetBuffer = Binary.appendBytes((byte) (packetId & 0xff), packetBuffer);
+                    pk.setBuffer(packetBuffer, 1);
+                    pk.decode();
+                    this.inbound.offer(pk);
+                    // 不能直接调用this.player, 因为player可能尚未创建出来
+                    // this.player.handleDataPacket(pk);
+                }
+                return;
             }
 
             // 0.14
@@ -231,7 +233,7 @@ public class RakNetPlayerSession extends SimpleChannelInboundHandler<RakMessage>
             byte[] packetBuffer;
 
             // 玩家确认协议号后, 将根据协议号直接采用相应逻辑处理
-            if(Server.getInstance().minimumProtocol < ProtocolInfo.v1_1_0 && this.channel.config().getProtocolVersion() < 8) {
+            if(Server.getInstance().minimumProtocol < ProtocolInfo.v1_1_0 && this.channel.config().getProtocolVersion() <= 8) {
                 if(this.player != null && this.player.confirmProtocol){
                     if(this.player.protocol < ProtocolInfo.v1_1_0){
                         packetBuffer = new byte[buffer.readableBytes()];

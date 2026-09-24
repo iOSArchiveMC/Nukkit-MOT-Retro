@@ -1358,7 +1358,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 this.doFirstSpawn();
             }
 
-            this.sendPlayStatus(PlayStatusPacket.PLAYER_SPAWN);
+            if (this.protocol > ProtocolInfo.v_0_11_0) {
+                this.sendPlayStatus(PlayStatusPacket.PLAYER_SPAWN);
+            }
 
             if (protocol <= ProtocolInfo.v1_5_0) {
                 this.server.getPluginManager().callEvent(new PlayerLocallyInitializedEvent(this));
@@ -1444,6 +1446,12 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         }
 
         this.spawned = true;
+
+        if(this.protocol < ProtocolInfo.v_0_16_0){
+            this.sendExperience(this.getExperience());
+            this.sendExperienceLevel(this.getExperienceLevel());
+            this.getFoodData().sendFoodLevel();
+        }
 
         this.sendMovementSpeed();
 
@@ -2819,6 +2827,16 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
      * Send all default attributes
      */
     public void sendAttributes() {
+        if(this.protocol <= ProtocolInfo.v_0_16_0){
+            UpdateAttributesPacket pk = new UpdateAttributesPacket();
+            pk.entityId = 0;
+            pk.entries = new Attribute[]{
+                Attribute.getAttribute(Attribute.MAX_HEALTH).setMaxValue(this.getMaxHealth()).setValue(this.getHealth()),
+                Attribute.getAttribute(Attribute.MOVEMENT_SPEED).setValue(this.getMovementSpeed())
+            };
+            this.dataPacket(pk);
+            return;
+        }
         UpdateAttributesPacket pk = new UpdateAttributesPacket();
         pk.entityId = this.getId();
         pk.entries = new Attribute[]{
@@ -6390,6 +6408,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                         item = this.inventory.getItemInHand();
                     }
 
+                    if(this.protocol > ProtocolInfo.v_0_13_2 && this.protocol < ProtocolInfo.v_0_16_0){
+                        aimPos = (new Vector3(-Math.sin(yaw / 180 * Math.PI) * Math.cos(pitch / 180 * Math.PI), -Math.sin(pitch / 180 * Math.PI), Math.cos(yaw / 180 * Math.PI) * Math.cos(pitch / 180 * Math.PI))).normalize();
+                    }
+
                     PlayerInteractEvent playerInteractEvent = new PlayerInteractEvent(this, item, aimPos, null, PlayerInteractEvent.Action.RIGHT_CLICK_AIR);
 
                     this.getServer().getPluginManager().callEvent(playerInteractEvent);
@@ -6846,16 +6868,51 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     break;
                 }
 
+                AnimatePacket animatePacket = (AnimatePacket) packet;
+
+                // prevent client send illegal packet to server and broadcast to other client and make other client crash
+                if (animatePacket.action == null // illegal action id
+                    || animatePacket.action == AnimatePacket.Action.WAKE_UP // these actions are only for server to client
+                    || animatePacket.action == AnimatePacket.Action.CRITICAL_HIT
+                    || animatePacket.action == AnimatePacket.Action.MAGIC_CRITICAL_HIT) {
+                    break; // maybe we should cancel the event here? but if client send too many packets, server will lag
+                }
+
                 PlayerAnimationEvent animationEvent = new PlayerAnimationEvent(this, ((AnimatePacket) packet).action);
                 this.server.getPluginManager().callEvent(animationEvent);
                 if (animationEvent.isCancelled()) {
                     break;
                 }
 
-                AnimatePacket animatePacket = new AnimatePacket();
+                AnimatePacket.Action animation = animationEvent.getAnimationType();
+
+                switch (animation) {
+                    case ROW_RIGHT:
+                    case ROW_LEFT:
+                        if (this.riding instanceof EntityBoat) {
+                            if (this.protocol >= ProtocolInfo.v1_21_130_28) {
+                                ((EntityBoat) this.riding).onPaddle(animation, 1); // Paddle time got removed from packet. Needs debugging!!
+                            } else {
+                                ((EntityBoat) this.riding).onPaddle(animation, ((AnimatePacket) packet).rowingTime);
+                            }
+                        }
+                        break;
+                }
+
+                if (animationEvent.getAnimationType() == AnimatePacket.Action.SWING_ARM) {
+                    this.setNoShieldTicks(NO_SHIELD_DELAY);
+                }
+
                 animatePacket.eid = this.getId();
                 animatePacket.action = animationEvent.getAnimationType();
-                Server.broadcastPacket(this.getViewers().values(), animatePacket);
+                for (Player player : this.getViewers().values()) {
+                    // Skip row actions from lower version players to higher version viewers (causes unknown error)
+                    if (player.protocol >= ProtocolInfo.v1_21_130_28 && this.protocol < ProtocolInfo.v1_21_130_28
+                        && (animation == AnimatePacket.Action.ROW_RIGHT || animation == AnimatePacket.Action.ROW_LEFT)) {
+                        continue;
+                    }
+                    player.dataPacket(packet);
+                }
             }
 
             case "SetHealthPacket" -> {
@@ -7062,71 +7119,120 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
             case "ContainerSetSlotPacket" -> {
                 if (!this.spawned || !this.isAlive()) {
-                    break;
+                    return;
                 }
 
-                ContainerSetSlotPacket containerSetSlotPacket = (ContainerSetSlotPacket) packet;
-                if (containerSetSlotPacket.slot < 0) {
-                    break;
+                ContainerSetSlotPacket pk = (ContainerSetSlotPacket) packet;
+                if (pk.slot < 0) {
+                    return;
                 }
 
-                Inventory inventoryTran;
-                int slot;
-                Item sourceItem;
-                Item targetItem = containerSetSlotPacket.item;
-
-                if (containerSetSlotPacket.windowId == 0) { //Our inventory
-                    if (containerSetSlotPacket.slot >= this.inventory.getSize()) {
-                        break;
+                Inventory inv;
+                InventoryAction transaction;
+                if (pk.windowId == 0) { //Our inventory
+                    inv = this.getInventory();
+                    if (pk.slot >= inv.getSize()) {
+                        return;
                     }
                     if (this.isCreative()) {
-                        if (containerSetSlotPacket.item.getId() == Item.AIR || Item.getCreativeItemIndex(ProtocolInfo.v_0_14_3, containerSetSlotPacket.item) != -1) {
-                            this.inventory.setItem(containerSetSlotPacket.slot, containerSetSlotPacket.item);
-                            this.inventory.setHotbarSlotIndex(containerSetSlotPacket.slot, containerSetSlotPacket.slot); //links hotbar[packet.slot] to slots[packet.slot]
+                        if (Item.getCreativeItemIndex(this.getGameVersion(), pk.item) != -1) {
+                            inv.setItem(pk.slot, pk.item);
+                            this.getInventory().setHotbarSlotIndex(pk.slot, pk.slot); //links hotbar[packet.slot] to slots[packet.slot]
                         }
-                        break;// 创造不需要再继续transaction了
                     }
-                    inventoryTran = this.inventory;
-                    slot = containerSetSlotPacket.slot;
-                    sourceItem = this.inventory.getItem(containerSetSlotPacket.slot);
-                    targetItem =  containerSetSlotPacket.item;
-                } else if (containerSetSlotPacket.windowId == ContainerSetContentPacket.SPECIAL_ARMOR) { //Our armor
-                    if (containerSetSlotPacket.slot >= 4) {
-                        break;
+                    transaction = new SlotChangeAction(inv, pk.slot, inv.getItem(pk.slot), pk.item);
+                } else if (pk.windowId == ContainerSetContentPacket_v113.SPECIAL_ARMOR) { //Our armor
+                    inv = this.getInventory();
+                    if (pk.slot >= 4) {
+                        return;
                     }
-                    inventoryTran = this.inventory;
-                    slot = containerSetSlotPacket.slot + this.inventory.getSize();
-                    sourceItem = this.inventory.getArmorItem(containerSetSlotPacket.slot);
-                    targetItem =  containerSetSlotPacket.item;
+                    transaction = new SlotChangeAction(inv, pk.slot + inv.getSize(), this.getInventory().getArmorItem(pk.slot), pk.item);
+                } else if (playerHandle.getWindowIndex().containsKey(pk.windowId)) {
+                    inv = this.getWindowById(pk.windowId);
 
-                } else if (this.windowIndex.containsKey(containerSetSlotPacket.windowId)) {
-                    Inventory inv = this.windowIndex.get(containerSetSlotPacket.windowId);
-
-                    if (!(inv instanceof AnvilInventory)) {// 不是铁砧
-                        this.craftingType = CRAFTING_SMALL;
+                    if (!(inv instanceof AnvilInventory)) {
+                        this.craftingType = Player.CRAFTING_SMALL;
                     }
 
-                    if ((inv instanceof EnchantInventory) && containerSetSlotPacket.item.hasEnchantments()) {//附魔台交互
-                        // ((EnchantInventory) inv).onEnchant(this, inv.getItem(containerSetSlotPacket.slot), containerSetSlotPacket.item);
+                    if (inv instanceof EnchantInventory && pk.item.hasEnchantments()) {
+                        //((EnchantInventory) inv).onEnchant(player, inv.getItem(pk.slot), pk.item);
                     }
-                    inventoryTran = inv;
-                    slot = containerSetSlotPacket.slot;
-                    sourceItem = inv.getItem(containerSetSlotPacket.slot);
-                    targetItem =  containerSetSlotPacket.item;
 
+                    transaction = new SlotChangeAction(inv, pk.slot, inv.getItem(pk.slot), pk.item);
                 } else {
-                    break;
+                    return;
                 }
 
-                if (sourceItem.equals(targetItem, true, true) &&
-                        targetItem.getCount() == sourceItem.getCount()
-                ) { //No changes!
+                if (inv != null) {
+                    Item sourceItem = inv.getItem(pk.slot);
+                    Item heldItem = sourceItem.clone();
+                    heldItem.setCount(sourceItem.getCount() - pk.item.getCount());
+                    if (heldItem.getCount() > 0) { //In win10, click mouse and hold on item
+                        InventoryClickEvent inventoryClickEvent = new InventoryClickEvent(this, inv, pk.slot, sourceItem, heldItem);
+                        this.getServer().getPluginManager().callEvent(inventoryClickEvent);
+                        //TODO Fix hold on bug and support Cancellable
+                    }
+                }
+
+                if (transaction.getSourceItem().deepEquals(transaction.getTargetItem()) && transaction.getTargetItem().getCount() == transaction.getSourceItem().getCount()) { //No changes!
                     //No changes, just a local inventory update sent by the server
-                    // this.getServer().getLogger().info("物品未改变-取消本次槽位设置!");
-                    break;
+                    return;
                 }
 
-                inventoryTran.setItem(slot, targetItem);
+
+                //TODO
+                if (transaction.isValid(this)) {
+                    if (transaction.execute(this)) {
+                        transaction.onExecuteSuccess(this);
+                    } else {
+                        transaction.onExecuteFail(this);
+                    }
+                }
+
+                /*if (player.currentTransaction == null || player.currentTransaction.getCreationTime() < (System.currentTimeMillis() - 8 * 1000)) {
+                    if (player.currentTransaction != null) {
+                        for (Inventory inventory : player.currentTransaction.getInventories()) {
+                            if (inventory instanceof PlayerInventory) {
+                                ((PlayerInventory) inventory).sendArmorContents(player);
+                            }
+                            inventory.sendContents(player);
+                        }
+                    }
+                    player.currentTransaction = new SimpleTransactionGroup(player);
+                }
+
+                player.currentTransaction.addTransaction(transaction);
+
+                if (player.currentTransaction.canExecute() || player.isCreative()) {
+                    HashSet<String> achievements = new HashSet<>();
+
+                    for (Transaction tr : player.currentTransaction.getTransactions()) {
+                        Inventory inv1 = tr.getInventory();
+
+                        if (inv1 instanceof FurnaceInventory) {
+                            if (tr.getSlot() == 2) {
+                                switch (((FurnaceInventory) inv1).getResult().getId()) {
+                                    case Item.IRON_INGOT:
+                                        achievements.add("acquireIron");
+                                        break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (player.currentTransaction.execute(player.isCreative())) {
+                        for (String achievement : achievements) {
+                            player.awardAchievement(achievement);
+                        }
+                    }
+
+                    player.currentTransaction = null;
+                } else {
+                    if (pk.item.getId() != 0) {
+                        inventory.sendSlot(pk.hotbarSlot, player);
+                        inventory.sendSlot(pk.slot, player);
+                    }
+                }*/
             }
 
             case "ContainerClosePacket" -> {
@@ -7771,7 +7877,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         setHealthPacket.health = (int) this.getHealth();
         this.dataPacket(setHealthPacket);
 
-        this.sendAttributes_old();
+        this.sendAttributes();
 
         SetDifficultyPacket setDifficultyPacket = new SetDifficultyPacket();
         setDifficultyPacket.difficulty = this.server.getDifficulty();
@@ -7801,16 +7907,6 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         this.forceMovement = this.teleportPosition = this.getLocation();
 
         // this.server.onPlayerLogin(this);
-    }
-
-    public void sendAttributes_old() {
-        UpdateAttributesPacket pk = new UpdateAttributesPacket();
-        pk.entityId = 0;
-        pk.entries = new Attribute[]{
-                Attribute.getAttribute(Attribute.MAX_HEALTH).setMaxValue(this.getMaxHealth()).setValue(this.getHealth()),
-                Attribute.getAttribute(Attribute.MOVEMENT_SPEED).setValue(this.getMovementSpeed())
-        };
-        this.dataPacket(pk);
     }
 
     private void onBlockBreakContinue(Vector3 pos, BlockFace face) {
@@ -8977,7 +9073,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                         .setMaxValue(this.getAbsorption() % 2 != 0 ? this.getMaxHealth() + 1 : this.getMaxHealth())
                         .setValue(this.health > 0 ? (this.health < getMaxHealth() ? this.health : getMaxHealth()) : 0);
                 pk.entries = new Attribute[]{attr};
-                pk.entityId = this.protocol <= ProtocolInfo.v_1_0_0 ? 0 : this.id;
+                pk.entityId = this.protocol <= ProtocolInfo.v_0_16_0 ? 0 : this.id;
                 this.dataPacket(pk);
             }else{
                 SetHealthPacket pk = new SetHealthPacket();
@@ -8998,7 +9094,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                         .setMaxValue(this.getAbsorption() % 2 != 0 ? this.getMaxHealth() + 1 : this.getMaxHealth())
                         .setValue(this.health > 0 ? (this.health < getMaxHealth() ? this.health : getMaxHealth()) : 0);
                 pk.entries = new Attribute[]{attr};
-                pk.entityId = this.protocol <= ProtocolInfo.v_1_0_0 ? 0 : this.id;
+                pk.entityId = this.protocol <= ProtocolInfo.v_0_16_0 ? 0 : this.id;
                 this.dataPacket(pk);
             }else{
                 SetHealthPacket pk = new SetHealthPacket();
@@ -9081,7 +9177,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     public void setAttribute(Attribute attribute) {
         UpdateAttributesPacket pk = new UpdateAttributesPacket();
         pk.entries = new Attribute[]{attribute};
-        pk.entityId = this.id;
+        pk.entityId = this.protocol <= ProtocolInfo.v_0_16_0 ? 0 : this.id;
         this.dataPacket(pk);
     }
 

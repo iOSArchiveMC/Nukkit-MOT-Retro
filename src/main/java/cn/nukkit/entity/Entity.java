@@ -1759,7 +1759,7 @@ public abstract class Entity extends Location implements Metadatable {
                 continue;
             }
             MobEffectPacket pk = new MobEffectPacket();
-            pk.eid = this.id;
+            pk.eid = player.protocol < ProtocolInfo.v_0_16_0 ? 0 : this.id;
             pk.effectId = effect.getId();
             pk.amplifier = effect.getAmplifier();
             pk.particles = effect.isVisible();
@@ -3437,13 +3437,13 @@ public abstract class Entity extends Location implements Metadatable {
         boolean result = setDataProperty(ProtocolInfo.CURRENT_PROTOCOL, data, send);
         // 0.12.1 - 1.0.0
         EntityData data_014 = EntityMetadataController.highMetadataToOldMetadata(data, ProtocolInfo.v_0_14_3);
-        EntityData data_016 = EntityMetadataController.highMetadataToOldMetadata(data, ProtocolInfo.v_0_16_0);
+        //EntityData data_016 = EntityMetadataController.highMetadataToOldMetadata(data, ProtocolInfo.v_0_16_0);
         if(data_014 != null){
             setDataProperty(ProtocolInfo.v_0_14_3, data_014, send);
         }
-        if(data_016 != null){
-            setDataProperty(ProtocolInfo.v_0_16_0, data_016, send);
-        }
+//        if(data_016 != null){
+//            setDataProperty(ProtocolInfo.v_0_16_0, data_016, send);
+//        }
         return result;
     }
 
@@ -3683,20 +3683,20 @@ public abstract class Entity extends Location implements Metadatable {
         protocol = ProtocolInfo.v_0_14_3;
         int propertyId_014 = (propertyId == EntityHuman.DATA_PLAYER_FLAGS) ? EntityHuman.DATA_PLAYER_FLAGS_014 : Entity.DATA_FLAGS_014;
         int id_014 = EntityMetadataController.highDataFlagToOldDataFlag(propertyId, id, ProtocolInfo.v_0_14_3);
-        int propertyId_016 = (propertyId == EntityHuman.DATA_PLAYER_FLAGS) ? EntityHuman.DATA_PLAYER_FLAGS_016 : Entity.DATA_FLAGS;
-        int id_016 = EntityMetadataController.highDataFlagToOldDataFlag(propertyId, id, ProtocolInfo.v_0_16_0);
+        // int propertyId_016 = (propertyId == EntityHuman.DATA_PLAYER_FLAGS) ? EntityHuman.DATA_PLAYER_FLAGS_016 : Entity.DATA_FLAGS;
+        // int id_016 = EntityMetadataController.highDataFlagToOldDataFlag(propertyId, id, ProtocolInfo.v_0_16_0);
         if(id_014 != -1){
             if (this.getDataFlag(ProtocolInfo.v_0_14_3, propertyId_014, id_014) != value) {
                 int flags = this.getDataPropertyByte(protocol, propertyId_014);
                 flags ^= 1 << id_014;
                 this.setDataProperty(protocol, new ByteEntityData(propertyId_014, flags), true);
             }
-        } else if (id_016 != -1){
-            if (this.getDataFlag(ProtocolInfo.v_0_16_0, propertyId_016, id_016) != value) {
-                int flags = this.getDataPropertyByte(ProtocolInfo.v_0_16_0, propertyId_016);
-                flags ^= 1 << id_016;
-                this.setDataProperty(ProtocolInfo.v_0_16_0, new ByteEntityData(propertyId_016, flags), true);
-            }
+//        } else if (id_016 != -1){
+//            if (this.getDataFlag(ProtocolInfo.v_0_16_0, propertyId_016, id_016) != value) {
+//                int flags = this.getDataPropertyByte(ProtocolInfo.v_0_16_0, propertyId_016);
+//                flags ^= 1 << id_016;
+//                this.setDataProperty(ProtocolInfo.v_0_16_0, new ByteEntityData(propertyId_016, flags), true);
+//            }
         }
     }
 

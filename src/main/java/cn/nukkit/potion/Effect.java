@@ -279,7 +279,7 @@ public class Effect implements Cloneable {
             if (entity instanceof Player player) {
                 if (player.canReceiveEffectPacket(this.getId())) {
                     MobEffectPacket pk = new MobEffectPacket();
-                    pk.eid = entity.getId();
+                    pk.eid = player.protocol < ProtocolInfo.v_0_16_0 ? 0 : entity.getId();
                     pk.effectId = this.getId();
                     pk.amplifier = this.getAmplifier();
                     pk.particles = this.isVisible();
@@ -331,7 +331,7 @@ public class Effect implements Cloneable {
             if (entityLiving instanceof Player player) {
                 if (player.canReceiveEffectPacket(this.getId())) {
                     MobEffectPacket pk = new MobEffectPacket();
-                    pk.eid = player.getId();
+                    pk.eid = player.protocol <= ProtocolInfo.v_0_16_0 ? 0 : player.getId();
                     pk.effectId = this.getId();
                     pk.eventId = MobEffectPacket.EVENT_REMOVE;
                     pk.tick = player.getServer().getTick();

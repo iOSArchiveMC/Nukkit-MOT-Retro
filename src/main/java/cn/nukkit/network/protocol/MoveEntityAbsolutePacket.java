@@ -47,9 +47,6 @@ public class MoveEntityAbsolutePacket extends DataPacket {
 
     @Override
     public void decode() {
-        if(this.protocol <= ProtocolInfo.v_0_13_2){
-            int length = getInt();
-        }
         if(this.protocol <= ProtocolInfo.v_0_15_10){
             this.eid = this.getLong();
             this.x = this.getFloat();
@@ -101,29 +98,26 @@ public class MoveEntityAbsolutePacket extends DataPacket {
 
     @Override
     public void encode() {
-        if(this.protocol <= ProtocolInfo.v_0_13_2){
+        if(this.protocol <= ProtocolInfo.v_0_15_10){
             this.tryReset();
-            this.putInt( 1 );
+            if(this.protocol <= ProtocolInfo.v_0_14_3){
+                this.putInt( 1 );
+            }
             this.putLong(this.eid); //eid
             this.putFloat((float) this.x);
             this.putFloat((float) this.y);
             this.putFloat((float) this.z);
-            this.putFloat((float) this.yaw);
-            if(this.protocol > ProtocolInfo.v_0_11_0){
-                this.putFloat((float) this.headYaw);
+            if(this.protocol <= ProtocolInfo.v_0_14_3){
+                this.putFloat((float) this.yaw);
+                if(this.protocol > ProtocolInfo.v_0_11_0){
+                    this.putFloat((float) this.headYaw);
+                }
+                this.putFloat((float) this.pitch);
+            }else{
+                this.putRotationByte(this.pitch);
+                this.putRotationByte(this.yaw);
+                this.putRotationByte(this.headYaw);
             }
-            this.putFloat((float) this.pitch);
-            return;
-        }
-        if(this.protocol <= ProtocolInfo.v_0_15_10){
-            this.tryReset();
-            this.putLong(this.eid);
-            this.putFloat((float) this.x);
-            this.putFloat((float) this.y);
-            this.putFloat((float) this.z);
-            this.putRotationByte((byte) (this.pitch));
-            this.putRotationByte((byte) (this.headYaw));
-            this.putRotationByte((byte) (this.yaw));
             return;
         }
         this.reset();

@@ -437,6 +437,13 @@ public class Network {
      */
     public List<DataPacket> processBatch(BatchPacket packet, Player player){
         byte[] data;
+
+        int cmf = packet.payload[0] & 0xFF;
+        int flg = packet.payload[1] & 0xFF;
+        if (!((cmf & 0x0F) == 8 && ((cmf << 8) | flg) % 31 == 0)) {
+            return null;
+        }
+
         try {
             data = Zlib.inflate(packet.payload, 64 * 1024 * 1024);
         } catch (Exception e) {

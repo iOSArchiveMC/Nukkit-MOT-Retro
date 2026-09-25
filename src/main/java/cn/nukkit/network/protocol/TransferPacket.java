@@ -11,6 +11,8 @@ public class TransferPacket extends DataPacket {
 
     public String address;
     public int port = 19132;
+    @Deprecated
+    public byte version = 4; // IPv?
     /**
      * @since v729
      */
@@ -36,6 +38,22 @@ public class TransferPacket extends DataPacket {
 
     @Override
     public void encode() {
+        if(this.protocol < ProtocolInfo.v_0_13_0){
+            this.tryReset();
+            this.putByte(this.version);
+            if(this.version == 4){
+                String[] parts = address.split("\\.");
+                for (String seg : parts) {
+                    int val = Integer.parseInt(seg);
+                    int rev = (~val) & 0xff;
+                    this.putByte((byte) rev);
+                }
+                this.putShort(port);
+                return;
+            }else if(this.version == 6){
+                //IPv6
+            }
+        }
         this.reset();
         this.putString(address);
         this.putLShort(port);
@@ -86,7 +104,7 @@ public class TransferPacket extends DataPacket {
         if(this.protocol >= ProtocolInfo.v1_2_0){
             return NETWORK_ID;
         }else if(this.protocol <= ProtocolInfo.v_0_12_1){
-            return ProtocolInfo.oldProtocolInfo.get((byte) this.protocol).get(this.getClass());
+            return ProtocolInfo.oldProtocolInfo.get(this.protocol).get(this.getClass());
         }
         return NETWORK_ID;
     }

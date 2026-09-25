@@ -1450,7 +1450,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         if(this.protocol < ProtocolInfo.v_0_16_0){
             this.sendExperience(this.getExperience());
             this.sendExperienceLevel(this.getExperienceLevel());
-            this.getFoodData().sendFoodLevel();
+            this.foodData.sendFoodLevel();
         }
 
         this.sendMovementSpeed();
@@ -2831,8 +2831,8 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             UpdateAttributesPacket pk = new UpdateAttributesPacket();
             pk.entityId = 0;
             pk.entries = new Attribute[]{
-                Attribute.getAttribute(Attribute.MAX_HEALTH).setMaxValue(this.getMaxHealth()).setValue(this.getHealth()),
-                Attribute.getAttribute(Attribute.MOVEMENT_SPEED).setValue(this.getMovementSpeed())
+                Attribute.getAttribute(Attribute.MAX_HEALTH).setMaxValue(this.getMaxHealth()).setValue(health > 0 ? (health < getMaxHealth() ? health : getMaxHealth()) : 0),
+                Attribute.getAttribute(Attribute.MOVEMENT_SPEED).setValue(this.speedToSend).setDefaultValue(this.getMovementSpeed()),
             };
             this.dataPacket(pk);
             return;
@@ -6112,7 +6112,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 if(this.protocol > ProtocolInfo.v_0_11_0) {
                     this.uuid = loginPacket.clientUUID;
                 }else{
-                    this.uuid = UUID.randomUUID();
+                    this.uuid = UUID.fromString(String.valueOf(loginPacket.clientId));
                 }
 
                 this.rawUUID = Binary.writeUUID(this.uuid);

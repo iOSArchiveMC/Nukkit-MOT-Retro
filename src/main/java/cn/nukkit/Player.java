@@ -6112,7 +6112,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 if(this.protocol > ProtocolInfo.v_0_11_0) {
                     this.uuid = loginPacket.clientUUID;
                 }else{
-                    this.uuid = UUID.fromString(String.valueOf(loginPacket.clientId));
+                    this.uuid = UUID.randomUUID();
                 }
 
                 this.rawUUID = Binary.writeUUID(this.uuid);

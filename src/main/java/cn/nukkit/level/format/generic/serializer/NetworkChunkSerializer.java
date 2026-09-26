@@ -158,6 +158,7 @@ public class NetworkChunkSerializer {
         for (int i = sections.length - 1; i >= 0; i--) {
             if (!sections[i].isEmpty()) {
                 subChunkCount = i + 1;
+                Server.getInstance().getLogger().info("subchunkcount" + i);
                 break;
             }
         }
@@ -288,11 +289,8 @@ public class NetworkChunkSerializer {
             }
         }else{
             // biome id
-            byte[] biomeid = new byte[2048];
-            for (int i = 0; i < biomeColors.length; i++) {
-                int d = biomeColors[i];
-                biomeid[i] = (byte) ((d & 0xFF000000) >> 24);
-            }
+            byte[] biomeid = new byte[512];
+            Arrays.fill(biomeid, (byte) 0);
             stream.put(biomeid);
         }
 

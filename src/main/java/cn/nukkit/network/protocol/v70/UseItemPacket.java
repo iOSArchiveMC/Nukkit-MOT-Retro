@@ -69,7 +69,11 @@ public class UseItemPacket  extends DataPacket {
             this.item=Item.get(this.getShort());
             this.meta = (short) this.getShort();
             this.item.setDamage((int)this.meta);
-            this.eid = this.getLong();
+            if(this.protocol > ProtocolInfo.v_0_10_0){
+                this.eid = this.getLong();
+            }else{
+                this.eid = this.getInt();
+            }
         }
         this.fx = this.getFloat();
         this.fy = this.getFloat();

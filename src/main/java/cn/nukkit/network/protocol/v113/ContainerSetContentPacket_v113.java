@@ -15,7 +15,7 @@ public class ContainerSetContentPacket_v113 extends DataPacket_v113 {
     @Override
     public byte pid() {
         if(this.protocol < ProtocolInfo.v_1_0_0){
-            return ProtocolInfo.oldProtocolInfo.get(this.protocol).get(ContainerSetContentPacket.class);
+            return ProtocolInfo.oldProtocolInfo.get(this.protocol).get(this.getClass());
         }
         return NETWORK_ID;
     }

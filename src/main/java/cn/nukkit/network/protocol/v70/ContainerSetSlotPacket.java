@@ -3,11 +3,12 @@ package cn.nukkit.network.protocol.v70;
 import cn.nukkit.item.Item;
 import cn.nukkit.network.protocol.DataPacket;
 import cn.nukkit.network.protocol.ProtocolInfo;
+import cn.nukkit.network.protocol.v113.ContainerSetSlotPacket_v113;
 
 public class ContainerSetSlotPacket  extends DataPacket {
     @Override
     public byte pid() {
-        return ProtocolInfo.oldProtocolInfo.get(this.protocol).get(this.getClass());
+        return ProtocolInfo.oldProtocolInfo.get(this.protocol).get(ContainerSetSlotPacket_v113.class);
     }
 
     public int windowId;

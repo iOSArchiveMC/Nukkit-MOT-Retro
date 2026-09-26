@@ -14,7 +14,7 @@ public class ContainerSetSlotPacket_v113 extends DataPacket_v113 {
     @Override
     public byte pid() {
         if(this.protocol < ProtocolInfo.v_1_0_0){
-            return ProtocolInfo.oldProtocolInfo.get(this.protocol).get(ContainerSetSlotPacket.class);
+            return ProtocolInfo.oldProtocolInfo.get(this.protocol).get(this.getClass());
         }
         return NETWORK_ID;
     }
@@ -27,8 +27,14 @@ public class ContainerSetSlotPacket_v113 extends DataPacket_v113 {
 
     @Override
     public void decode() {
-        if(this.protocol <= ProtocolInfo.v_0_15_10){
+        if(this.protocol < ProtocolInfo.v_1_0_0){
             this.windowid = this.getByte();
+            if(this.protocol >= ProtocolInfo.v_0_16_0){
+                this.slot = this.getVarInt();
+                this.hotbarSlot = this.getVarInt();
+                this.item = this.getSlotV113(this.protocol);
+                return;
+            }
             this.slot = this.getShort();
             this.hotbarSlot = this.slot;
             if(this.protocol <= ProtocolInfo.v_0_12_1){
@@ -53,14 +59,13 @@ public class ContainerSetSlotPacket_v113 extends DataPacket_v113 {
     public void encode() {
         if(this.protocol <= ProtocolInfo.v_1_0_0){
             this.tryReset();
+            this.putByte((byte) this.windowid);
             if(this.protocol >= ProtocolInfo.v_0_16_0){
-                this.putByte((byte) this.windowid);
                 this.putVarInt(this.slot);
                 this.putVarInt(this.hotbarSlot);
                 this.putSlot(this.protocol, this.item);
                 return;
             }
-            this.putByte((byte) this.windowid);
             this.putShort(this.slot);
             if(this.protocol <= ProtocolInfo.v_0_12_1){
                 this.putSlot_old(this.protocol, this.item);

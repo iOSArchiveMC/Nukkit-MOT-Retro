@@ -1651,6 +1651,11 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             }
         }
 
+        if(Server.getInstance().minimumProtocol < ProtocolInfo.v1_1_0 && this.protocol < ProtocolInfo.v1_1_0 && !ProtocolInfo.oldProtocolInfo.get(this.protocol).containsKey(packet.getClass())){
+            return false;
+            //0.15 闪退由玩家进服过程中有玩家移动导致
+        }
+
         if (Nukkit.DEBUG > 2 /*&& !server.isIgnoredPacket(packet.getClass())*/) {
             log.trace("Outbound {}: {}", this.getName(), packet);
         }
@@ -7892,12 +7897,12 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         }
 
         if (this.gamemode == Player.SPECTATOR) {
-            ContainerSetContentPacket containerSetContentPacket = new ContainerSetContentPacket();
-            containerSetContentPacket.windowId = ContainerSetContentPacket.SPECIAL_CREATIVE;
+            ContainerSetContentPacket_v113 containerSetContentPacket = new ContainerSetContentPacket_v113();
+            containerSetContentPacket.windowid = ContainerSetContentPacket.SPECIAL_CREATIVE;
             this.dataPacket(containerSetContentPacket);
         } else {
-            ContainerSetContentPacket containerSetContentPacket = new ContainerSetContentPacket();
-            containerSetContentPacket.windowId = ContainerSetContentPacket.SPECIAL_CREATIVE;
+            ContainerSetContentPacket_v113 containerSetContentPacket = new ContainerSetContentPacket_v113();
+            containerSetContentPacket.windowid = ContainerSetContentPacket.SPECIAL_CREATIVE;
             containerSetContentPacket.slots = Item.getCreativeItems(this.protocol).stream().toArray(Item[]::new);
             this.dataPacket(containerSetContentPacket);
         }

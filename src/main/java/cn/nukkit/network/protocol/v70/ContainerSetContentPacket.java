@@ -3,11 +3,12 @@ package cn.nukkit.network.protocol.v70;
 import cn.nukkit.item.Item;
 import cn.nukkit.network.protocol.DataPacket;
 import cn.nukkit.network.protocol.ProtocolInfo;
+import cn.nukkit.network.protocol.v113.ContainerSetContentPacket_v113;
 
 public class ContainerSetContentPacket  extends DataPacket {
     @Override
     public byte pid() {
-        return ProtocolInfo.oldProtocolInfo.get(this.protocol).get(this.getClass());
+        return ProtocolInfo.oldProtocolInfo.get(this.protocol).get(ContainerSetContentPacket_v113.class);
     }
 
     public static final byte SPECIAL_INVENTORY = (byte) 0x0;//玩家的背包？

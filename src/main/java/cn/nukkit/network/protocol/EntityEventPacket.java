@@ -122,7 +122,11 @@ public class EntityEventPacket extends DataPacket {
     @Override
     public void decode() {
         if(this.protocol <= ProtocolInfo.v_0_15_10){
-            this.eid = this.getLong();
+            if(this.protocol > ProtocolInfo.v_0_10_0) {
+                this.eid = this.getLong();
+            }else{
+                this.eid = this.getInt();
+            }
             this.event = (byte) this.getByte();
             this.event_014 = this.event;
             return;
@@ -143,7 +147,11 @@ public class EntityEventPacket extends DataPacket {
     public void encode() {
         if(this.protocol <= ProtocolInfo.v_0_15_10){
             this.tryReset();
-            this.putLong(this.eid);
+            if(this.protocol > ProtocolInfo.v_0_10_0){
+                this.putLong(this.eid);
+            }else{
+                this.putInt((int) this.eid);
+            }
             switch(event){
                 case AMBIENT_SOUND:
                     event_014 = AMBIENT_SOUND_014;

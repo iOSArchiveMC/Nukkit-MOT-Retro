@@ -42,7 +42,7 @@ public class MovePlayerPacket extends DataPacket {
             if(this.protocol <= ProtocolInfo.v_0_10_0){
                 this.pitch = getFloat();
                 this.headYaw = getFloat();
-                this.mode = MODE_NORMAL;
+                this.mode = (byte) getByte();
                 return;
             }
             this.headYaw = getFloat();
@@ -110,7 +110,7 @@ public class MovePlayerPacket extends DataPacket {
                 this.putFloat(yaw);
                 this.putFloat(pitch);
                 this.putFloat(headYaw);
-                this.putByte((byte) 0x00);
+                this.putByte((byte) (mode & 0xff));
                 return;
             }
             this.putFloat(yaw);

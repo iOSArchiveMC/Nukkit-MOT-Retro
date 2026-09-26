@@ -1358,9 +1358,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 this.doFirstSpawn();
             }
 
-            if (this.protocol > ProtocolInfo.v_0_11_0) {
-                this.sendPlayStatus(PlayStatusPacket.PLAYER_SPAWN);
-            }
+            this.sendPlayStatus(PlayStatusPacket.PLAYER_SPAWN);
 
             if (protocol <= ProtocolInfo.v1_5_0) {
                 this.server.getPluginManager().callEvent(new PlayerLocallyInitializedEvent(this));

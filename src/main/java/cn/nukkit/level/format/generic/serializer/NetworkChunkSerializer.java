@@ -10,6 +10,7 @@ import cn.nukkit.level.biome.Biome;
 import cn.nukkit.level.format.ChunkSection;
 import cn.nukkit.level.format.generic.BaseChunk;
 import cn.nukkit.level.format.generic.BaseFullChunk;
+import cn.nukkit.level.format.generic.EmptyChunkSection;
 import cn.nukkit.level.format.leveldb.structure.LevelDBChunkSection;
 import cn.nukkit.level.util.PalettedBlockStorage;
 import cn.nukkit.nbt.NBTIO;
@@ -206,21 +207,6 @@ public class NetworkChunkSerializer {
                                     | posY];
                             }
 
-                        int anvilIndex = (posY << 7) + (posZ << 3) + (posX >> 1);
-                        int dbsl = dbBlockSkyLight[anvilIndex] & 0xff;
-                        int dbl = dbBlockLight[anvilIndex] & 0xff;
-                        if ((posX & 1) == 0) {
-                            dbsl = dbsl & 0x0f;
-                            dbl = dbl & 0x0f;
-                        } else {
-                            dbsl = dbsl >> 4;
-                            dbl = dbl >> 4;
-                        }
-                        orderBlockData[anvilIndex] = dbBlockData[((posX << 8) | (posZ << 4) | posY) >> 1];
-                        orderBlockSkyLight[anvilIndex] = (byte) (dbsl & 0xff);
-                        // orderBlockLight[anvilIndex] = (byte) (dbl & 0xff);
-                    }
-                }
                             int anvilIndex = (posY << 7) + (posZ << 3) + (posX >> 1);
                             int dbsl = dbBlockSkyLight[anvilIndex] & 0xff;
                             int dbl = dbBlockLight[anvilIndex] & 0xff;
@@ -463,10 +449,6 @@ public class NetworkChunkSerializer {
         private byte[] payload;
     }
 
-    /**
-     * @param anvilBlockIds
-     * @return
-     */
     public static byte[] mca_to_mcr_blockIds(byte[] anvilBlockIds){
         // anvil划分子区块，子区块与子区块之间堆叠起来，由于旧版y最大为128，因此划分为8个子区块
         // mcr不会划分子区块
@@ -485,10 +467,6 @@ public class NetworkChunkSerializer {
         return mcrBlockIds;
     }
 
-    /**
-     * @param anvilBlockData
-     * @return
-     */
     public static byte[] mca_to_mcr_blockData(byte[] anvilBlockData) {
         // anvil划分子区块，子区块与子区块之间堆叠起来，由于旧版y最大为128，因此划分为8个子区块
         // mcr不会划分子区块

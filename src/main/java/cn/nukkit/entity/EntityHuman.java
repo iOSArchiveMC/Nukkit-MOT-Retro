@@ -345,7 +345,7 @@ public class EntityHuman extends EntityHumanType {
                 // Send the PlayerList ADD only when this viewer hasn't received it yet;
                 // resending ADD hides the entity on NetEase clients.
                 if (!player.sentSkins.contains(this.uuid)) {
-                    String xboxUserId = ((Player) this).protocol <= ProtocolInfo.v_1_0_0 ? "" : ((Player) this).getLoginChainData().getXUID();
+                    String xboxUserId = ((Player) this).protocol <= ProtocolInfo.v_1_0_0 ? null : ((Player) this).getLoginChainData().getXUID();
                     this.server.updatePlayerListData(
                             new PlayerListPacket.Entry(this.uuid, this.getId(), ((Player) this).getDisplayName(), this.getSkin(), xboxUserId, ((Player) this).getLocatorBarColor()),
                             new Player[]{player});

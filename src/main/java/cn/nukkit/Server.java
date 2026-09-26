@@ -1586,7 +1586,7 @@ public class Server {
     @Deprecated
     public void onPlayerCompleteLoginSequence(Player player) {
         this.playerList.put(player.getUniqueId(), player);
-        this.updatePlayerListData(player.getUniqueId(), player.getId(), player.getDisplayName(), player.getSkin(), player.protocol <= ProtocolInfo.v_1_0_0 ? "" :  player.getLoginChainData().getXUID());
+        this.updatePlayerListData(player.getUniqueId(), player.getId(), player.getDisplayName(), player.getSkin(), player.protocol <= ProtocolInfo.v_1_0_0 ? null :  player.getLoginChainData().getXUID());
     }
 
     public void addPlayer(InetSocketAddress socketAddress, Player player) {
@@ -1595,7 +1595,7 @@ public class Server {
 
     public void addOnlinePlayer(Player player) {
         this.playerList.put(player.getUniqueId(), player);
-        PlayerListPacket.Entry entry = new PlayerListPacket.Entry(player.getUniqueId(), player.getId(), player.getDisplayName(), player.getSkin(), player.protocol <= ProtocolInfo.v_1_0_0 ? "" : player.getLoginChainData().getXUID(), player.getLocatorBarColor());
+        PlayerListPacket.Entry entry = new PlayerListPacket.Entry(player.getUniqueId(), player.getId(), player.getDisplayName(), player.getSkin(), player.protocol <= ProtocolInfo.v_1_0_0 ? null : player.getLoginChainData().getXUID(), player.getLocatorBarColor());
         Player[] viewers = this.playerList.values().stream()
                 .filter(viewer -> !viewer.sentSkins.contains(player.getUniqueId()))
                 .toArray(Player[]::new);
@@ -1693,7 +1693,7 @@ public class Server {
                         p.getId(),
                         p.getDisplayName(),
                         p.getSkin(),
-                        p.protocol <= ProtocolInfo.v_1_0_0 ? "" : p.getLoginChainData().getXUID(),
+                        p.protocol <= ProtocolInfo.v_1_0_0 ? null : p.getLoginChainData().getXUID(),
                         p.getLocatorBarColor()))
                 .toArray(PlayerListPacket.Entry[]::new);
 

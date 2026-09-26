@@ -1013,7 +1013,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 .toArray(Player[]::new);
         if (playerListViewers.length > 0) {
             this.server.updatePlayerListData(
-                    new PlayerListPacket.Entry(this.getUniqueId(), this.getId(), this.displayName, skin, this.protocol <= ProtocolInfo.v_1_0_0 ? "" : this.loginChainData.getXUID(), this.getLocatorBarColor()),
+                    new PlayerListPacket.Entry(this.getUniqueId(), this.getId(), this.displayName, skin, this.protocol <= ProtocolInfo.v_1_0_0 ? null : this.loginChainData.getXUID(), this.getLocatorBarColor()),
                     playerListViewers);
         }
 
@@ -1049,7 +1049,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         if (this.spawned || !onlyWhenSpawned) {
             PlayerListPacket.Entry entry = new PlayerListPacket.Entry(
                     this.getUniqueId(), this.getId(), this.displayName, this.getSkin(),
-                    this.protocol <= ProtocolInfo.v_1_0_0 ? "" : this.loginChainData.getXUID(), this.getLocatorBarColor());
+                    this.protocol <= ProtocolInfo.v_1_0_0 ? null : this.loginChainData.getXUID(), this.getLocatorBarColor());
             Player[] standardViewers = this.server.playerList.values().stream()
                     .filter(viewer -> viewer.sentSkins.contains(this.getUniqueId()))
                     .filter(viewer -> !PlayerEntitySkinSender.requiresRetainedEntry(viewer))

@@ -42,17 +42,23 @@ public class ChangeDimensionPacket extends DataPacket {
     @Override
     public void encode() {
         if(this.protocol < ProtocolInfo.v_1_0_0){
+            this.tryReset();
             if(this.protocol >= ProtocolInfo.v_0_16_0){
                 this.putVarInt(this.dimension);
                 this.putVector3f(this.x, this.y, this.z);
                 this.putBoolean(this.respawn);
                 return;
             }
-            this.putByte((byte) (dimension & 0xff));
-            this.putFloat(x);
-            this.putFloat(y);
-            this.putFloat(z);
-            this.putByte((byte) 0);
+            this.putByte(this.dimension);
+            if(this.protocol > ProtocolInfo.v_0_14_3){
+                this.putFloat(x);
+                this.putFloat(y);
+                this.putFloat(z);
+            }
+            /*
+            Sending other byte will let the client ( 0.15.10 ) jump into the start menu game screen ( 0.14.3 ) jump into the secret loading screen
+            */
+            this.putByte(this.respawn ? 0 : 1);
             return;
         }
         this.reset();

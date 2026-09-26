@@ -183,23 +183,28 @@ public class NetworkChunkSerializer {
 
         // leveldb 转为 anvil
         LevelDBChunkSection section;
+        EmptyChunkSection sectionEmpty;
+        byte[] dbBlockIds;
+        byte[] dbBlockData;
+        byte[] dbBlockSkyLight;
+        byte[] dbBlockLight;
         for (int i = offset; i < subChunkCount + offset; ++i) {
-            section = (LevelDBChunkSection) sections[i];
-            byte[] dbBlockIds = section.getSectionBlockIds();
-            byte[] dbBlockData = section.getSectionBlockData();
-            byte[] dbBlockSkyLight = section.getSkyLightArray();
-            byte[] dbBlockLight = section.getLightArray();
-
-            // 转换leveldb的 xzy 为 anvil的 yzx
-            for (int posY = 0; posY < 16; ++posY) {
-                for (int posX = 0; posX < 16; ++posX) {
-                    for (int posZ = 0; posZ < 16; ++posZ) {
-                        if (dbBlockIds[(posX << 8) | (posZ << 4) | posY] > 200 && protocolId >= ProtocolInfo.v_0_14_3) {
-                            orderBlockIds[(posY << 8) + (posZ << 4) + posX] = 0;
-                        } else {
-                            orderBlockIds[(posY << 8) + (posZ << 4) + posX] = dbBlockIds[(posX << 8) | (posZ << 4)
+            if(sections[i] instanceof LevelDBChunkSection){
+                section = (LevelDBChunkSection) sections[i];
+                dbBlockIds = section.getSectionBlockIds();
+                dbBlockData = section.getSectionBlockData();
+                dbBlockSkyLight = section.getSkyLightArray();
+                dbBlockLight = section.getLightArray();
+                // 转换leveldb的 xzy 为 anvil的 yzx
+                for (int posY = 0; posY < 16; ++posY) {
+                    for (int posX = 0; posX < 16; ++posX) {
+                        for (int posZ = 0; posZ < 16; ++posZ) {
+                            if (dbBlockIds[(posX << 8) | (posZ << 4) | posY] > 200 && protocolId >= ProtocolInfo.v_0_14_3) {
+                                orderBlockIds[(posY << 8) + (posZ << 4) + posX] = 0;
+                            } else {
+                                orderBlockIds[(posY << 8) + (posZ << 4) + posX] = dbBlockIds[(posX << 8) | (posZ << 4)
                                     | posY];
-                        }
+                            }
 
                         int anvilIndex = (posY << 7) + (posZ << 3) + (posX >> 1);
                         int dbsl = dbBlockSkyLight[anvilIndex] & 0xff;
@@ -216,6 +221,30 @@ public class NetworkChunkSerializer {
                         // orderBlockLight[anvilIndex] = (byte) (dbl & 0xff);
                     }
                 }
+                            int anvilIndex = (posY << 7) + (posZ << 3) + (posX >> 1);
+                            int dbsl = dbBlockSkyLight[anvilIndex] & 0xff;
+                            int dbl = dbBlockLight[anvilIndex] & 0xff;
+                            if ((posX & 1) == 0) {
+                                dbsl = dbsl & 0x0f;
+                                dbl = dbl & 0x0f;
+                            } else {
+                                dbsl = dbsl >> 4;
+                                dbl = dbl >> 4;
+                            }
+                            orderBlockData[anvilIndex] = dbBlockData[((posX << 8) | (posZ << 4) | posY) >> 1];
+                            orderBlockSkyLight[anvilIndex] = (byte) (dbsl & 0xff);
+                            // orderBlockLight[anvilIndex] = (byte) (dbl & 0xff);
+                        }
+                    }
+                }
+            }else if(sections[i] instanceof EmptyChunkSection) {
+                sectionEmpty = (EmptyChunkSection) sections[i];
+                Arrays.fill(orderBlockIds, (byte) 0);
+                Arrays.fill(orderBlockData, (byte) 0);
+                orderBlockSkyLight = sectionEmpty.getSkyLightArray(); //无论格式如何弄都是空的，需要填充而已
+                orderBlockData = sectionEmpty.getLightArray();
+            }else{ //Maybe mca ? evil
+                Server.getInstance().getLogger().error("Invaild chunk section");
             }
             blockIdArray.put(orderBlockIds);
             blockDataArray.put(orderBlockData);

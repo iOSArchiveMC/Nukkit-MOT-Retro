@@ -186,6 +186,7 @@ public class NetworkChunkSerializer {
         // leveldb 转为 anvil
         LevelDBChunkSection section;
         EmptyChunkSection sectionEmpty;
+        cn.nukkit.level.format.anvil.ChunkSection sectionMca;
         byte[] dbBlockIds;
         byte[] dbBlockData;
         byte[] dbBlockSkyLight;
@@ -230,6 +231,12 @@ public class NetworkChunkSerializer {
                 Arrays.fill(orderBlockData, (byte) 0);
                 orderBlockSkyLight = sectionEmpty.getSkyLightArray(); //无论格式如何弄都是空的，需要填充而已
                 orderBlockData = sectionEmpty.getLightArray();
+            }else if(sections[i] instanceof cn.nukkit.level.format.anvil.ChunkSection){ //Maybe mca ? evil
+                sectionMca = (cn.nukkit.level.format.anvil.ChunkSection) sections[i];
+                orderBlockIds = sectionMca.getIdArray();
+                orderBlockData = sectionMca.getDataArray();
+                orderBlockSkyLight = sectionMca.getSkyLightArray();
+                orderBlockLight = sectionMca.getLightArray();
             }else{ //Maybe mca ? evil
                 Server.getInstance().getLogger().error("Invaild chunk section");
             }
@@ -244,8 +251,8 @@ public class NetworkChunkSerializer {
         if (protocolId <= ProtocolInfo.v_0_11_0) {
             targetBlockIds = mca_to_mcr_blockIds(blockIdArray.array());
             targetBlockData = mca_to_mcr_blockData(blockDataArray.array());
-            targetBlockSkyLight = mca_to_mcr_blockData(blockDataArray.array());
-            targetBlockLight = mca_to_mcr_blockData(blockDataArray.array());
+            targetBlockSkyLight = mca_to_mcr_blockData(blockSkyLightArray.array());
+            targetBlockLight = mca_to_mcr_blockData(blockLightArray.array());
         }else{
             targetBlockIds = blockIdArray.array();
             targetBlockData = blockDataArray.array();

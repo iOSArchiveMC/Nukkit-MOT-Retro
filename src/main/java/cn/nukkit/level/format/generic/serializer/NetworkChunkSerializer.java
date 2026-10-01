@@ -158,9 +158,12 @@ public class NetworkChunkSerializer {
         for (int i = sections.length - 1; i >= 0; i--) {
             if (!sections[i].isEmpty()) {
                 subChunkCount = i + 1;
-                Server.getInstance().getLogger().info("subchunkcount" + i);
                 break;
             }
+        }
+
+        if(subChunkCount > 8){
+            subChunkCount = 9;
         }
 
         NetworkChunkData networkChunkData = new NetworkChunkData(GameVersion.byProtocol(protocolId, false), subChunkCount, antiXray, dimensionData);
@@ -296,7 +299,7 @@ public class NetworkChunkSerializer {
             }
         }else{
             // biome id
-            byte[] biomeid = new byte[512];
+            byte[] biomeid = new byte[256];
             Arrays.fill(biomeid, (byte) 0);
             stream.put(biomeid);
         }

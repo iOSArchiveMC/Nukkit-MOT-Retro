@@ -159,9 +159,15 @@ public class EntityEventPacket extends DataPacket {
                 case RESPAWN:
                     event_014 = RESPAWN_014;
                     break;
+                case EATING_ITEM:
+                    event_014 = USE_ITEM;
+                    break;
                 default:
                     event_014 = event;
                     break;
+            }
+            if(event_014 > 17){
+                event_014 = 0;
             }
             this.putByte((byte) (event_014 & 0xff));
             return;

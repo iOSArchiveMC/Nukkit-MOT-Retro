@@ -213,7 +213,7 @@ public class LevelEventPacket extends DataPacket {
 
     @Override
     public void encode() {
-        if(this.protocol <= ProtocolInfo.v_0_14_3){
+        if(this.protocol <= ProtocolInfo.v_0_15_10){
             this.tryReset();
             this.putShort(this.evid);
             if(this.protocol > ProtocolInfo.v_0_10_0){

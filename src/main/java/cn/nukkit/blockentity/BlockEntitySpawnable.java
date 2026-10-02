@@ -45,7 +45,7 @@ public abstract class BlockEntitySpawnable extends BlockEntity {
         pk.z = (int) this.z;
 
         try {
-            pk.namedTag = protocol <= ProtocolInfo.v_0_14_3 ?
+            pk.namedTag = protocol <= ProtocolInfo.v_0_15_10 ?
                     NBTIO.write_old(tag, ByteOrder.LITTLE_ENDIAN) :
                     NBTIO.write(tag, ByteOrder.LITTLE_ENDIAN, true);
         } catch (IOException e) {

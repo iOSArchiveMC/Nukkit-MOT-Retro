@@ -403,7 +403,7 @@ public class NetworkChunkSerializer {
         }
 
         try {
-            if (protocol <= ProtocolInfo.v_0_14_3) {
+            if (protocol <= ProtocolInfo.v_0_15_10) {
                 return NBTIO.write_old(tagList, ByteOrder.LITTLE_ENDIAN);
             }
             return NBTIO.write(tagList, ByteOrder.LITTLE_ENDIAN, true);

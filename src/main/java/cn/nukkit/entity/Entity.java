@@ -1777,7 +1777,7 @@ public abstract class Entity extends Location implements Metadatable {
 
     public void sendData(Player player, EntityMetadata data) {
         SetEntityDataPacket pk = new SetEntityDataPacket();
-        pk.eid = player.protocol < ProtocolInfo.v_0_16_0 ? 0: this.id;
+        pk.eid = player.protocol < ProtocolInfo.v_0_16_0 ? 0 : this.id;
         pk.metadata = data == null ? this.dataPropertiesController.getDataProperties(player.protocol).clone() : data;
         pk.syncedProperties = this.propertySyncData();
 

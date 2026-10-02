@@ -77,6 +77,7 @@ import cn.nukkit.network.protocol.types.inventory.ContainerSlotType;
 import cn.nukkit.network.protocol.types.inventory.FullContainerName;
 import cn.nukkit.network.protocol.types.inventory.itemstack.request.ItemStackRequest;
 import cn.nukkit.network.protocol.v113.ContainerSetContentPacket_v113;
+import cn.nukkit.network.protocol.v113.ContainerSetSlotPacket_v113;
 import cn.nukkit.network.protocol.v113.ProtocolInfo_v113;
 import cn.nukkit.network.protocol.v20.RotateHeadPacket;
 import cn.nukkit.network.protocol.v20.UnloadChunkPacket;
@@ -6965,7 +6966,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                         } else {
                             EntityEventPacket pk = new EntityEventPacket();
                             pk.eid = this.getId();
-                            pk.event = EntityEventPacket.USE_ITEM;
+                            pk.event = EntityEventPacket.EATING_ITEM;
                             this.dataPacket(pk);
                             Server.broadcastPacket(this.getViewers().values(), pk);
 
@@ -7120,19 +7121,19 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 }
             }
 
-            case "ContainerSetSlotPacket" -> {
+            case "ContainerSetSlotPacket_v113" -> {
                 if (!this.spawned || !this.isAlive()) {
                     return;
                 }
 
-                ContainerSetSlotPacket pk = (ContainerSetSlotPacket) packet;
+                ContainerSetSlotPacket_v113 pk = (ContainerSetSlotPacket_v113) packet;
                 if (pk.slot < 0) {
                     return;
                 }
 
                 Inventory inv;
                 InventoryAction transaction;
-                if (pk.windowId == 0) { //Our inventory
+                if (pk.windowid == 0) { //Our inventory
                     inv = this.getInventory();
                     if (pk.slot >= inv.getSize()) {
                         return;
@@ -7144,14 +7145,14 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                         }
                     }
                     transaction = new SlotChangeAction(inv, pk.slot, inv.getItem(pk.slot), pk.item);
-                } else if (pk.windowId == ContainerSetContentPacket_v113.SPECIAL_ARMOR) { //Our armor
+                } else if (pk.windowid == ContainerSetContentPacket_v113.SPECIAL_ARMOR) { //Our armor
                     inv = this.getInventory();
                     if (pk.slot >= 4) {
                         return;
                     }
                     transaction = new SlotChangeAction(inv, pk.slot + inv.getSize(), this.getInventory().getArmorItem(pk.slot), pk.item);
-                } else if (playerHandle.getWindowIndex().containsKey(pk.windowId)) {
-                    inv = this.getWindowById(pk.windowId);
+                } else if (playerHandle.getWindowIndex().containsKey(pk.windowid)) {
+                    inv = this.getWindowById(pk.windowid);
 
                     if (!(inv instanceof AnvilInventory)) {
                         this.craftingType = Player.CRAFTING_SMALL;

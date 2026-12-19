@@ -38,14 +38,14 @@ public class MobEquipmentPacket extends DataPacket {
                 this.eid = this.getInt();
             }
             if(this.protocol <= ProtocolInfo.v_0_11_0) {
-                this.item= Item.get(this.getShort());
+                this.item = Item.get(this.getShort());
                 this.meta = this.getShort();
                 this.item.setDamage(this.meta);
             }else {
                 this.item = this.getSlot_old(this.protocol);
             }
             this.inventorySlot = this.getByte();// slot
-            if(this.protocol < ProtocolInfo.v_0_10_0){
+            if(this.protocol <= ProtocolInfo.v_0_10_0){
                 return;
             }
             this.hotbarSlot = this.getByte();// selectedHotbarIndex

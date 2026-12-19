@@ -1652,7 +1652,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             }
         }
 
-        if(Server.getInstance().minimumProtocol < ProtocolInfo.v1_1_0 && this.protocol < ProtocolInfo.v1_1_0 && !ProtocolInfo.oldProtocolInfo.get(this.protocol).containsKey(packet.getClass())){
+        if(Server.getInstance().minimumProtocol < ProtocolInfo.v1_1_0 && this.protocol < ProtocolInfo.v1_1_0 && !(Objects.requireNonNull(ProtocolInfo.oldProtocolInfo.get(this.protocol))).containsKey(packet.getClass())){
             return false;
             //0.15 闪退由玩家进服过程中有玩家移动导致
         }
@@ -6158,6 +6158,18 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     loginPacket.skin.setSkinBytes(Base64.getDecoder().decode(Skin.STEVE_SKIN));
                 }
 
+                try {
+                    this.loginChainData = ClientChainData.read(loginPacket);
+                } catch (ClientChainData.TooBigSkinException ex) {
+                    this.close("", "disconnectionScreen.invalidSkin");
+                    return;
+                } catch (IllegalArgumentException | IllegalStateException ex) {
+                    this.server.getLogger().debug("Rejected malformed login chain from "
+                        + this.getAddress() + ": " + ex.getMessage(), ex);
+                    this.close("", "disconnectionScreen.invalidName");
+                    return;
+                }
+
                 if (!loginPacket.skin.isValid(this.protocol)) {
                     this.close("", "disconnectionScreen.invalidSkin");
                     return;
@@ -6963,7 +6975,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                 potion.applyPotion(this);
                             }
 
-                        } else {
+                        } else { //if(this.getFoodData().getLevel() != this.getFoodData().getMaxLevel())
                             EntityEventPacket pk = new EntityEventPacket();
                             pk.eid = this.getId();
                             pk.event = EntityEventPacket.EATING_ITEM;
@@ -9415,6 +9427,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         if (targets != null) {
             Server.broadcastPacket(targets, pk);
         } else {
+            pk.eid = this.protocol < ProtocolInfo.v_0_16_0 ? 0 : this.getId();
             this.dataPacket(pk);
         }
     }

@@ -115,8 +115,8 @@ public class MoveEntityAbsolutePacket extends DataPacket {
                 this.putFloat((float) this.pitch);
             }else{
                 this.putRotationByte(this.pitch);
-                this.putRotationByte(this.yaw);
                 this.putRotationByte(this.headYaw);
+                this.putRotationByte(this.yaw);
             }
             return;
         }

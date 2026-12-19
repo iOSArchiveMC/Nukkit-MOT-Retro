@@ -104,7 +104,7 @@ public class Skin {
 
     public boolean isValid(int protocol) {
         if(protocol <= ProtocolInfo.v_1_0_0){
-            return this.skinBytes != null &&  (this.skinBytes.length == SINGLE_SKIN_SIZE || this.skinBytes.length == DOUBLE_SKIN_SIZE);
+            return this.getSkinData().data != null &&  (this.getSkinData().data.length == SINGLE_SKIN_SIZE || this.getSkinData().data.length == DOUBLE_SKIN_SIZE);
         }
         return isValid(Server.getInstance().doNotLimitSkinGeometry);
     }

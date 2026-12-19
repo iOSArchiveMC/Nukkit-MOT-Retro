@@ -110,13 +110,13 @@ public class MovePlayerPacket extends DataPacket {
                 this.putFloat(yaw);
                 this.putFloat(pitch);
                 this.putFloat(headYaw);
-                this.putByte((byte) (mode & 0xff));
+                this.putByte(mode != 0 ? 1 : 0);
                 return;
             }
             this.putFloat(yaw);
             this.putFloat(headYaw);
             this.putFloat(pitch);
-            this.putByte((byte) (mode & 0xff));
+            this.putByte(mode != 0 ? 1 : 0);
             if(this.protocol >= ProtocolInfo.v_0_10_0){
                 this.putByte(onGround ? (byte) 1 : 0);
             }

@@ -1802,6 +1802,7 @@ public abstract class Entity extends Location implements Metadatable {
             player.dataPacket(pk);
         }
         if (this instanceof Player player) {
+            pk.eid = player.protocol < ProtocolInfo.v_0_16_0 ? 0 : this.id;
             pk.metadata = data == null ? this.dataPropertiesController.getDataProperties(((Player)this).protocol).clone() : data;
             player.dataPacket(pk);
         }
@@ -1809,7 +1810,7 @@ public abstract class Entity extends Location implements Metadatable {
 
     public void despawnFrom(Player player) {
         if (this.hasSpawned.containsKey(player.getLoaderId())) {
-            if(this.isPlayer && player.protocol <= ProtocolInfo.v_0_14_3){ // 0.14及其以下采用RmeovePlayer数据包
+            if(this instanceof EntityHuman && player.protocol <= ProtocolInfo.v_0_14_3){ // 0.14及其以下采用RmeovePlayer数据包
                 RemovePlayerPacket pk = new RemovePlayerPacket();
                 pk.eid = this.getId();
                 pk.uuid = this.getUniqueId();

@@ -55,7 +55,7 @@ public class Attribute implements Cloneable {
     }
 
     public static void init() {
-        addAttribute(ABSORPTION, "minecraft:absorption", "generic.absorption", 0.00f, 340282346638528859811704183484516925440.00f, 0.00f);
+        addAttribute(ABSORPTION, "minecraft:absorption", "generic.absorption", 0.00f, 16.00f, 0.00f);
         addAttribute(SATURATION, "minecraft:player.saturation", "player.saturation", 0.00f, 20.00f, 5.00f);
         addAttribute(EXHAUSTION, "minecraft:player.exhaustion", "player.exhaustion",0.00f, 5.00f, 0.00f, false);
         addAttribute(KNOCKBACK_RESISTANCE, "minecraft:knockback_resistance", "generic.knockbackResistance", 0.00f, 1.00f, 0.00f);

@@ -12,13 +12,8 @@ import cn.nukkit.item.enchantment.Enchantment;
 import cn.nukkit.level.Sound;
 import cn.nukkit.nbt.tag.CompoundTag;
 import cn.nukkit.network.protocol.LevelEventPacket;
-import cn.nukkit.network.protocol.types.inventory.ContainerSlotType;
-import cn.nukkit.network.protocol.types.inventory.FullContainerName;
-import cn.nukkit.network.protocol.types.inventory.itemstack.request.ItemStackRequest;
 import cn.nukkit.network.protocol.types.inventory.itemstack.request.action.CraftRecipeOptionalAction;
 import cn.nukkit.network.protocol.types.inventory.itemstack.request.action.ItemStackRequestActionType;
-import cn.nukkit.network.protocol.types.inventory.itemstack.response.ItemStackResponseContainer;
-import cn.nukkit.network.protocol.types.inventory.itemstack.response.ItemStackResponseSlot;
 import lombok.extern.log4j.Log4j2;
 
 import java.util.*;
@@ -44,27 +39,19 @@ public class CraftRecipeOptionalProcessor implements ItemStackRequestActionProce
 
     @Override
     public ActionResponse handle(CraftRecipeOptionalAction action, Player player, ItemStackRequestContext context) {
-        Optional<Inventory> topWindow = player.getTopWindow();
-        if (topWindow.isEmpty()) {
+        Inventory inventory = player.getTopWindow().orElse(null);
+        if (inventory == null || !CraftRecipeActionProcessor.reserveRecipe(context, action)) {
             return context.error();
         }
-        Inventory inventory = topWindow.get();
-        context.put(ANVIL_FILTER_INDEX_KEY, action.getFilteredStringIndex());
-
-        ItemStackRequest request = context.getItemStackRequest();
-        String filterString = null;
-        String[] filterStrings = request.getFilterStrings();
-        if (filterStrings != null && filterStrings.length > 0) {
-            int index = action.getFilteredStringIndex();
-            if (index >= 0 && index < filterStrings.length) {
-                String candidate = filterStrings[index];
-                if (candidate != null && !candidate.isBlank()) {
-                    if (candidate.length() > 64) {
-                        return context.error();
-                    }
-                    filterString = candidate;
-                }
-            }
+        int index = action.getFilteredStringIndex();
+        context.put(ANVIL_FILTER_INDEX_KEY, index);
+        String[] filters = context.getItemStackRequest().getFilterStrings();
+        String filterString = filters != null && index >= 0 && index < filters.length ? filters[index] : null;
+        if (filterString != null && filterString.isBlank()) {
+            filterString = null;
+        }
+        if (filterString != null && filterString.length() > 64) {
+            return context.error();
         }
 
         Item result;
@@ -77,7 +64,8 @@ public class CraftRecipeOptionalProcessor implements ItemStackRequestActionProce
             }
             result = pair.result;
             levelCost = pair.levelCost;
-            CraftRecipeActionProcessor.addExpectedConsumeItem(expectedConsumes, anvilInventory.getInputSlot(), 1);
+            CraftRecipeActionProcessor.addExpectedConsumeItem(expectedConsumes, anvilInventory.getInputSlot(),
+                    anvilInventory.getInputSlot().getCount());
             CraftRecipeActionProcessor.addExpectedConsumeItem(expectedConsumes, anvilInventory.getMaterialSlot(), pair.materialCost);
 
             // Mirror legacy RepairItemTransaction: fire RepairItemEvent before any
@@ -98,10 +86,8 @@ public class CraftRecipeOptionalProcessor implements ItemStackRequestActionProce
             }
             result = eventOutput.clone();
             int finalCost = repairEvent.getCost();
-            if (!player.isCreative() && finalCost > 0) {
-                if (player.getExperienceLevel() < finalCost) {
-                    return context.error();
-                }
+            if (finalCost < 0 || !player.isCreative() && finalCost > player.getExperienceLevel()) {
+                return context.error();
             }
             final int commitCost = finalCost;
             context.onCommit(() -> {
@@ -125,21 +111,7 @@ public class CraftRecipeOptionalProcessor implements ItemStackRequestActionProce
             return context.error();
         }
 
-        result.autoAssignStackNetworkId();
-        player.getUIInventory().setItem(PlayerUIComponent.CREATED_ITEM_OUTPUT_UI_SLOT, result, false);
-
-        ItemStackResponseSlot responseSlot = new ItemStackResponseSlot(
-                PlayerUIComponent.CREATED_ITEM_OUTPUT_UI_SLOT,
-                PlayerUIComponent.CREATED_ITEM_OUTPUT_UI_SLOT,
-                result.getCount(), result.getStackNetId(),
-                result.hasCustomName() ? result.getCustomName() : "",
-                result.getDamage(), ""
-        );
-        return context.success(List.of(new ItemStackResponseContainer(
-                ContainerSlotType.CREATED_OUTPUT,
-                List.of(responseSlot),
-                new FullContainerName(ContainerSlotType.CREATED_OUTPUT, null)
-        )));
+        return CraftRecipeActionProcessor.stageOutput(player, result, context);
     }
 
     private record AnvilResult(Item result, int levelCost, int materialCost) {}
@@ -209,7 +181,9 @@ public class CraftRecipeOptionalProcessor implements ItemStackRequestActionProce
             int repair;
             int repair2;
             int repair3;
-            if (result.getMaxDurability() != -1 && sacrifice.getId() == repairMaterial) {
+            if (result.getMaxDurability() != -1 && (sacrifice.getId() == repairMaterial
+                    || target.getId() == Item.SHIELD
+                    && ItemTag.getTagSet(sacrifice.getNamespaceId()).contains(ItemTag.PLANKS.toString()))) {
                 // Anvil - repair via material
                 repair = Math.min(result.getDamage(), result.getMaxDurability() / 4);
                 if (repair <= 0) {
@@ -323,7 +297,7 @@ public class CraftRecipeOptionalProcessor implements ItemStackRequestActionProce
                 extraCost += costHelper;
                 result.clearCustomName();
             }
-        } else {
+        } else if (!filterString.equals(target.getCustomName())) {
             if (filterString.length() > 50) {
                 return null;
             }
@@ -430,7 +404,7 @@ public class CraftRecipeOptionalProcessor implements ItemStackRequestActionProce
 
     private static int getRepairMaterial(Item target) {
         return switch (target.getId()) {
-            case Item.WOODEN_SWORD, Item.WOODEN_PICKAXE, Item.WOODEN_SHOVEL, Item.WOODEN_AXE, Item.WOODEN_HOE ->
+            case Item.WOODEN_SWORD, Item.WOODEN_PICKAXE, Item.WOODEN_SHOVEL, Item.WOODEN_AXE, Item.WOODEN_HOE, Item.SHIELD ->
                     Item.PLANKS;
             case Item.IRON_SWORD, Item.IRON_PICKAXE, Item.IRON_SHOVEL, Item.IRON_AXE, Item.IRON_HOE,
                  Item.IRON_HELMET, Item.IRON_CHESTPLATE, Item.IRON_LEGGINGS, Item.IRON_BOOTS,
@@ -450,6 +424,7 @@ public class CraftRecipeOptionalProcessor implements ItemStackRequestActionProce
                  Item.NETHERITE_HELMET, Item.NETHERITE_CHESTPLATE, Item.NETHERITE_LEGGINGS, Item.NETHERITE_BOOTS ->
                     Item.NETHERITE_INGOT;
             case Item.ELYTRA -> Item.PHANTOM_MEMBRANE;
+            case Item.TURTLE_SHELL -> Item.SCUTE;
             default -> Item.AIR;
         };
     }

@@ -1,8 +1,10 @@
 package cn.nukkit.block;
 
+import cn.nukkit.GameVersion;
 import cn.nukkit.item.Item;
 import cn.nukkit.item.ItemBlock;
 import cn.nukkit.item.ItemTool;
+import cn.nukkit.network.protocol.ProtocolInfo;
 import cn.nukkit.utils.BlockColor;
 
 /**
@@ -12,6 +14,9 @@ public class BlockSlabRedSandstone extends BlockSlab {
 
     public static final int RED_SANDSTONE = 0;
     public static final int PURPUR = 1;
+    public static final int PRISMARINE = 2;
+    public static final int PRISMARINE_BRICKS = 3;
+    public static final int DARK_PRISMARINE = 4;
 
     public BlockSlabRedSandstone() {
         this(RED_SANDSTONE);
@@ -27,24 +32,41 @@ public class BlockSlabRedSandstone extends BlockSlab {
     }
 
     @Override
-    public String getName() {
-        String[] names = new String[]{
-                "Red Sandstone",
-                "Purpur",
-                "",
-                "",
-                "",
-                "",
-                "",
-                ""
-        };
+    public boolean isStateSupportedOn(GameVersion version) {
+        return version.getProtocol() >= ProtocolInfo.v1_2_0 || (this.getDamage() & 0x07) <= PURPUR;
+    }
 
-        return ((this.getDamage() & 0x08) > 0 ? "Upper " : "") + names[this.getDamage() & 0x07] + " Slab";
+    private static final String[] NAMES = new String[]{
+            "Red Sandstone",
+            "Purpur",
+            "",
+            "",
+            "",
+            "",
+            "",
+            ""
+    };
+
+    @Override
+    public String getName() {
+        return ((this.getDamage() & 0x08) > 0 ? "Upper " : "") + NAMES[this.getDamage() & 0x07] + " Slab";
     }
 
     @Override
     public int getToolType() {
         return ItemTool.TYPE_PICKAXE;
+    }
+
+    @Override
+    public double getHardness() {
+        switch (this.getDamage() & 0x07) {
+            case PRISMARINE:
+            case PRISMARINE_BRICKS:
+            case DARK_PRISMARINE:
+                return 1.5;
+            default:
+                return 2;
+        }
     }
 
     @Override

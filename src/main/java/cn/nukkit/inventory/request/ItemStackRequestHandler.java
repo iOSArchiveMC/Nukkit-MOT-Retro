@@ -53,6 +53,7 @@ public final class ItemStackRequestHandler {
         register(new CraftLoomActionProcessor());
         register(new CraftResultDeprecatedActionProcessor());
         register(new CraftNonImplementedActionProcessor());
+        register(new CraftReservedActionProcessor());
         register(new MineBlockActionProcessor());
         register(new LabTableCombineActionProcessor());
         register(new BeaconPaymentActionProcessor());
@@ -179,6 +180,12 @@ public final class ItemStackRequestHandler {
                 addAffectedInventory(affected, player, consume.getSource());
             } else if (writesCreatedOutput(action)) {
                 affected.add(player.getUIInventory());
+                // 合成监听器可能在扣料前交换合成格与背包物品，回滚时须同时恢复两边。
+                // A crafting listener can swap grid and player items before the first debit.
+                if (action instanceof RecipeItemStackRequestAction) {
+                    affected.add(player.getInventory());
+                    affected.add(player.getOffhandInventory());
+                }
             }
         } catch (Throwable t) {
             log.debug("{}: failed to resolve affected inventories for action {}", player.getName(), action.getType(), t);

@@ -1,5 +1,6 @@
 package cn.nukkit.network.protocol;
 
+import cn.nukkit.network.protocol.types.SoundAttachOptions;
 import lombok.ToString;
 
 @ToString
@@ -21,6 +22,22 @@ public class PlaySoundPacket extends DataPacket {
      * @since v2168 v1_26_40
      */
     public long loopCount;
+    /**
+     * @since v2192 v1_26_50_27
+     */
+    public boolean bypassListenerRangeCheck;
+    /**
+     * @since v2192 v1_26_50_27
+     */
+    public Float playbackPositionSeconds;
+    /**
+     * @since v2259 1.26.70
+     */
+    public Float startDelaySeconds;
+    /**
+     * @since v2259 1.26.70
+     */
+    public SoundAttachOptions attachOptions;
 
     @Override
     public byte pid() {
@@ -44,8 +61,17 @@ public class PlaySoundPacket extends DataPacket {
         this.putBlockVector3(this.x << 3, this.y << 3, this.z << 3);
         this.putLFloat(this.volume);
         this.putLFloat(this.pitch);
-        if (protocol >= ProtocolInfo.v1_26_40) {
-            this.putUnsignedVarInt(this.loopCount);
+        if (protocol >= ProtocolInfo.v1_26_50_27) {
+            this.putVarInt((int) this.loopCount);
+            this.putBoolean(this.bypassListenerRangeCheck);
+            this.putOptionalNull(this.serverSoundHandle, this::putLLong);
+            this.putOptionalNull(this.playbackPositionSeconds, this::putLFloat);
+            if (protocol >= ProtocolInfo.v1_26_70) {
+                this.putOptionalNull(this.startDelaySeconds, this::putLFloat);
+                this.putOptionalNull(this.attachOptions, SoundAttachOptions::put);
+            }
+        } else if (protocol >= ProtocolInfo.v1_26_40) {
+            this.putVarInt((int) this.loopCount);
             this.putOptionalNull(this.serverSoundHandle, this::putLLong);
         } else if (protocol >= ProtocolInfo.v1_26_20_26) {
             this.putOptionalNull(this.serverSoundHandle, this::putLLong);

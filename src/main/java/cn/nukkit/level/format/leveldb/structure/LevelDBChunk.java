@@ -16,9 +16,7 @@ import cn.nukkit.nbt.NBTIO;
 import cn.nukkit.nbt.tag.ByteTag;
 import cn.nukkit.nbt.tag.CompoundTag;
 import cn.nukkit.nbt.tag.ListTag;
-import cn.nukkit.utils.BinaryStream;
-import cn.nukkit.utils.BlockUpdateEntry;
-import cn.nukkit.utils.Zlib;
+import cn.nukkit.utils.*;
 import org.jetbrains.annotations.NotNull;
 
 import javax.annotation.Nullable;
@@ -38,6 +36,9 @@ public class LevelDBChunk extends BaseChunk {
 
     protected boolean subChunksDirty;
     protected boolean heightmapOrBiomesDirty;
+    private LevelProvider storageSaveProvider;
+    private int storageSaveX, storageSaveZ;
+    private boolean preserveTerrainBlending;
 
     private final Lock writeLock = new ReentrantLock();
 
@@ -54,8 +55,12 @@ public class LevelDBChunk extends BaseChunk {
                         @Nullable List<CompoundTag> entities, @Nullable List<CompoundTag> blockEntities, @NotNull ChunkState state) {
         this.provider = provider;
         this.setPosition(chunkX, chunkZ);
+        this.storageSaveProvider = provider;
+        this.storageSaveX = chunkX;
+        this.storageSaveZ = chunkZ;
 
-        this.dimensionData = provider == null ? DimensionData.LEGACY_DIMENSION : provider.getLevel().getDimensionData();
+        Level levelTemp = provider == null ? null : provider.getLevel();
+        this.dimensionData = levelTemp == null ? DimensionData.LEGACY_DIMENSION : levelTemp.getDimensionData();
         int minSectionY = this.dimensionData.getMinSectionY();
         int maxSectionY = this.dimensionData.getMaxSectionY();
         this.sections = new ChunkSection[this.dimensionData.getHeight() >> 4];
@@ -152,6 +157,12 @@ public class LevelDBChunk extends BaseChunk {
         return this.dimensionData.getSectionOffset();
     }
 
+    /** Whether the dimension captured by this chunk has a fixed section offset. */
+    public boolean hasStableSectionOffset() {
+        return this.dimensionData.getClass() == DimensionData.class
+                || this.dimensionData == DimensionData.LEGACY_DIMENSION;
+    }
+
     public void setState(@NotNull ChunkState state) {
         this.state = state;
     }
@@ -214,6 +225,48 @@ public class LevelDBChunk extends BaseChunk {
             }
         } else if (this.state.ordinal() >= ChunkState.POPULATED.ordinal()) {
             this.setState(ChunkState.GENERATED);
+        }
+    }
+
+    @Override
+    public CompoundTag saveStructureState() {
+        // Bedrock 的子区块记录不含方块光，重载 FINISHED 区块也不会再次补光。
+        // Bedrock subchunks omit block light, and FINISHED chunks skip the initial light pass on load.
+        CompoundTag state = super.saveStructureState();
+        if (!isLightPopulated()) return state;
+        CompoundTag lights = new CompoundTag();
+        for (ChunkSection section : sections) {
+            if (!(section instanceof LevelDBChunkSection)) continue;
+            byte[] data = section.getLightArray();
+            if (data != EmptyChunkSection.EMPTY_LIGHT_ARR && !Utils.isByteArrayEmpty(data)) {
+                lights.putByteArray(Integer.toString(section.getY()), data.clone());
+            }
+        }
+        if (!lights.isEmpty()) state.putCompound("BlockLight", lights);
+        return state;
+    }
+
+    @Override
+    public void loadStructureState(CompoundTag state) {
+        super.loadStructureState(state);
+        CompoundTag lights = state.getCompound("BlockLight");
+        if (lights.isEmpty()) return;
+        for (int i = 0; i < sections.length; i++) {
+            int y = i - getSectionOffset();
+            String key = Integer.toString(y);
+            if (!lights.contains(key)) continue;
+            byte[] data = lights.getByteArray(key);
+            if (data.length != EmptyChunkSection.EMPTY_LIGHT_ARR.length) {
+                throw new ChunkException("Invalid block light length for section " + y);
+            }
+            if (sections[i] instanceof EmptyChunkSection) {
+                LevelDBChunkSection air = new LevelDBChunkSection(this, y);
+                air.hasSkyLight = dimensionData.getDimensionId() == Level.DIMENSION_OVERWORLD;
+                sections[i] = air;
+            }
+            LevelDBChunkSection section = (LevelDBChunkSection) sections[i];
+            section.blockLight = data;
+            section.hasBlockLight = true;
         }
     }
 
@@ -489,6 +542,26 @@ public class LevelDBChunk extends BaseChunk {
         }*/
     }
 
+    /** Main-thread save admission also detects relocation through final setX/setZ methods. */
+    public void prepareStorageSave() {
+        if (this.storageSaveProvider != this.provider || this.storageSaveX != this.getX() || this.storageSaveZ != this.getZ()) {
+            this.setAllSubChunksDirty();
+            this.setHeightmapOrBiomesDirty();
+            this.preserveTerrainBlending = false;
+            this.storageSaveProvider = this.provider;
+            this.storageSaveX = this.getX();
+            this.storageSaveZ = this.getZ();
+        }
+    }
+
+    public void preserveTerrainBlending() {
+        this.preserveTerrainBlending = true;
+    }
+
+    public boolean shouldPreserveTerrainBlending() {
+        return this.preserveTerrainBlending;
+    }
+
     public boolean isSubChunksDirty() {
         return this.subChunksDirty;
     }
@@ -671,6 +744,9 @@ public class LevelDBChunk extends BaseChunk {
     @Override
     public LevelDBChunk cloneForChunkSending() {
         LevelDBChunk chunk = (LevelDBChunk) super.cloneForChunkSending();
+        if (this.biomes != null) {
+            chunk.biomes = this.biomes.clone();
+        }
 
         for (int i = 0; i < chunk.sections.length; i++) {
             ChunkSection section = chunk.sections[i];
@@ -714,11 +790,34 @@ public class LevelDBChunk extends BaseChunk {
     }
 
     @Override
+    public boolean setSection(float fY, ChunkSection section) {
+        // BaseChunk checks deprecated legacy arrays, which paletted sections always expose
+        // as empty. Inspect the actual storages before binding a replacement instead.
+        boolean changed;
+        if (section instanceof LevelDBChunkSection) {
+            this.setInternalSection(fY, section.isEmpty() ? EmptyChunkSection.bySectionY((int) fY) : section);
+            changed = true;
+        } else {
+            changed = super.setSection(fY, section);
+        }
+        this.subChunksDirty = true;
+        ChunkSection installed = this.getSection(fY);
+        if (installed instanceof LevelDBChunkSection levelDBSection) {
+            levelDBSection.setParent(this);
+            levelDBSection.setDirty();
+        }
+        return changed;
+    }
+
+    @Override
     protected void setInternalSection(float fY, ChunkSection section) {
-        super.setInternalSection(fY, section);
         if (section instanceof LevelDBChunkSection) {
             ((LevelDBChunkSection) section).setParent(this);
         }
+        // Readers may write as soon as the section slot is visible. Its dirty
+        // callback must already know the owning chunk before publication.
+        super.setInternalSection(fY, section);
+        this.subChunksDirty = true;
     }
 
     @Override

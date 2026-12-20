@@ -9,8 +9,6 @@ import cn.nukkit.network.protocol.InventoryTransactionPacket;
 import cn.nukkit.network.protocol.ProtocolInfo;
 import lombok.ToString;
 
-import java.util.Optional;
-
 /**
  * @author CreeperFace
  */
@@ -76,10 +74,12 @@ public class NetworkInventoryAction {
         this.sourceType = (int) packet.getUnsignedVarInt();
 
         if (useV1001InventoryTransactionShape) {
-            if (packet.getBoolean() && packet.getBoolean()) {
+            // v2192 起每对 bool 仅剩存在性内层 bool / since v2192 only the presence bool remains
+            boolean singleBool = packet.protocol >= ProtocolInfo.v1_26_50_27;
+            if (singleBool ? packet.getBoolean() : packet.getBoolean() && packet.getBoolean()) {
                 this.windowId = packet.getSingedByte();
             }
-            if (packet.getBoolean() && packet.getBoolean()) {
+            if (singleBool ? packet.getBoolean() : packet.getBoolean() && packet.getBoolean()) {
                 this.flags = packet.getUnsignedVarInt();
             }
             updateTransactionPartFlags(packet);
@@ -121,24 +121,46 @@ public class NetworkInventoryAction {
         packet.putUnsignedVarInt(this.sourceType);
 
         if (packet.protocol >= ProtocolInfo.v1_26_30) {
-            packet.putBoolean(true);
-            switch (this.sourceType) {
-                case SOURCE_CONTAINER:
-                case SOURCE_TODO:
-                    packet.putBoolean(true);
-                    packet.putByte((byte) this.windowId);
-                    break;
-                default:
-                    packet.putBoolean(false);
-                    break;
-            }
+            boolean v2192 = packet.protocol >= ProtocolInfo.v1_26_50_27;
+            if (v2192) {
+                // v2192：单存在性 bool / single presence bool
+                switch (this.sourceType) {
+                    case SOURCE_CONTAINER:
+                    case SOURCE_TODO:
+                        packet.putBoolean(true);
+                        packet.putByte((byte) this.windowId);
+                        break;
+                    default:
+                        packet.putBoolean(false);
+                        break;
+                }
 
-            packet.putBoolean(true);
-            if (this.sourceType == SOURCE_WORLD) {
-                packet.putBoolean(true);
-                packet.putUnsignedVarInt(this.flags);
+                if (this.sourceType == SOURCE_WORLD) {
+                    packet.putBoolean(true);
+                    packet.putUnsignedVarInt(this.flags);
+                } else {
+                    packet.putBoolean(false);
+                }
             } else {
-                packet.putBoolean(false);
+                packet.putBoolean(true);
+                switch (this.sourceType) {
+                    case SOURCE_CONTAINER:
+                    case SOURCE_TODO:
+                        packet.putBoolean(true);
+                        packet.putByte((byte) this.windowId);
+                        break;
+                    default:
+                        packet.putBoolean(false);
+                        break;
+                }
+
+                packet.putBoolean(true);
+                if (this.sourceType == SOURCE_WORLD) {
+                    packet.putBoolean(true);
+                    packet.putUnsignedVarInt(this.flags);
+                } else {
+                    packet.putBoolean(false);
+                }
             }
         } else {
             switch (this.sourceType) {
@@ -210,6 +232,16 @@ public class NetworkInventoryAction {
                         player.getServer().getLogger().error("Player " + player.getName() + " tried to set an invalid armor item");
                         return null;
                     }
+                }
+
+                if (this.windowId == ContainerIds.UI && this.inventorySlot == BeaconInventory.PAYMENT_UI_SLOT) {
+                    if (!(player.getWindowById(Player.BEACON_WINDOW_ID) instanceof BeaconInventory)) {
+                        return null;
+                    }
+                    // 统一付款槽地址，避免一次交易将同一槽位视作两个物品来源。
+                    // Use one address for the payment slot so a transaction counts it only once.
+                    this.windowId = Player.BEACON_WINDOW_ID;
+                    this.inventorySlot = 0;
                 }
 
                 // ID 124 with slot 14/15 is enchant inventory
@@ -331,6 +363,9 @@ public class NetworkInventoryAction {
 
                 Inventory window = player.getWindowById(this.windowId);
                 if (window != null) {
+                    if (window instanceof BeaconInventory && this.inventorySlot != 0) {
+                        return null;
+                    }
                     if (window instanceof BaseInventory) {
                         if (((BaseInventory) window).destroyed) {
                             player.getServer().getLogger().debug("Player " + player.getName() + " has an invalid open container with window ID " + this.windowId);
@@ -377,12 +412,11 @@ public class NetworkInventoryAction {
                     case SOURCE_TYPE_CRAFTING_REMOVE_INGREDIENT:
                         return new SlotChangeAction(player.getCraftingGrid(), this.inventorySlot, this.oldItem, this.newItem);
                     case SOURCE_TYPE_CONTAINER_DROP_CONTENTS:
-                        Optional<Inventory> inventory = player.getTopWindow();
-                        if (!inventory.isPresent()) {
-                            // No window open?
+                        Inventory inventory = player.getTopWindow().orElse(null);
+                        if (inventory == null || inventory instanceof BeaconInventory && this.inventorySlot != 0) {
                             return null;
                         }
-                        return new SlotChangeAction(inventory.get(), this.inventorySlot, this.oldItem, this.newItem);
+                        return new SlotChangeAction(inventory, this.inventorySlot, this.oldItem, this.newItem);
                     case SOURCE_TYPE_CRAFTING_RESULT:
                         if (player.getWindowById(Player.STONECUTTER_WINDOW_ID) instanceof StonecutterInventory) {
                             return new StonecutterItemAction(this.oldItem, this.newItem, SOURCE_TYPE_CRAFTING_RESULT);
@@ -404,10 +438,14 @@ public class NetworkInventoryAction {
                     Inventory inv = player.getWindowById(Player.ANVIL_WINDOW_ID);
 
                     if (!(inv instanceof AnvilInventory)) {
-                        // Hack: Fix beacon payment // TODO: Better fix
-                        if ((inv = player.getWindowById(Player.BEACON_WINDOW_ID)) instanceof BeaconInventory) {
-                            ((BeaconInventory) inv).setMaterial();
-                            return null;
+                        // 信标付款提示与铁砧共用这批伪窗口 ID。
+                        // Beacon payment notifications reuse these anvil pseudo-window IDs.
+                        if (player.getWindowById(Player.BEACON_WINDOW_ID) instanceof BeaconInventory) {
+                            if (this.inventorySlot != 0) {
+                                player.getServer().getLogger().debug(player.getName() + ": Unexpected beacon slot " + this.inventorySlot);
+                                return null;
+                            }
+                            return new BeaconItemAction();
                         }
 
                         if (player.getWindowById(Player.SMITHING_WINDOW_ID) instanceof SmithingInventory) {

@@ -143,11 +143,21 @@ public class CameraPresetsPacket extends DataPacket {
         if (this.protocol >= ProtocolInfo.v1_21_80) {
             this.putOptionalNull(preset.getControlScheme(), (controlScheme) -> this.putByte((byte) controlScheme.ordinal()));
         }
+        if (this.protocol >= ProtocolInfo.v1_26_50_27) {
+            // v2192 尾部新增 / trailing fields added in v2192
+            this.putBoolean(preset.isApplyInheritedStartingRotation());
+            this.putOptionalNull(preset.getStartingRotation(), startingRotation -> this.putVector2f(startingRotation));
+        }
     }
 
     protected void putCameraAimAssist(CameraAimAssistPreset aimAssist) {
         this.putOptionalNull(aimAssist.getIdentifier(), this::putString);
-        this.putOptionalNull(aimAssist.getTargetMode() == null? null: aimAssist.getTargetMode().ordinal(), this::putLInt);
+        Integer targetMode = aimAssist.getTargetMode() == null ? null : aimAssist.getTargetMode().ordinal();
+        if (this.protocol >= ProtocolInfo.v1_26_60) {
+            this.putOptionalNull(targetMode, mode -> this.putByte((byte) (int) mode));
+        } else {
+            this.putOptionalNull(targetMode, this::putLInt);
+        }
         this.putOptionalNull(aimAssist.getAngle(), vector2f -> this.putVector2f(vector2f));
         this.putOptionalNull(aimAssist.getDistance(), this::putLFloat);
     }
@@ -214,15 +224,26 @@ public class CameraPresetsPacket extends DataPacket {
             controlScheme = this.getOptional(null, b -> ControlScheme.values()[b.getByte()]);
         }
 
-        return new CameraPreset(identifier, parentPreset, pos, yaw, pitch, viewOffset, radius, minYawLimit, maxYawLimit,
+        CameraPreset preset = new CameraPreset(identifier, parentPreset, pos, yaw, pitch, viewOffset, radius, minYawLimit, maxYawLimit,
                 listener, effects, rotationSpeed, snapToTarget, entityOffset, horizontalRotationLimit, verticalRotationLimit,
                 continueTargeting, alignTargetAndCameraForward, blockListeningRadius, aimAssist, controlScheme
         );
+        if (this.protocol >= ProtocolInfo.v1_26_50_27) {
+            // v2192 尾部新增 / trailing fields added in v2192
+            preset.setApplyInheritedStartingRotation(this.getBoolean());
+            preset.setStartingRotation(this.getOptional(null, BinaryStream::getVector2f));
+        }
+        return preset;
     }
 
     protected CameraAimAssistPreset getCameraAimAssist() {
         String identifier = this.getOptional(null, BinaryStream::getString);
-        Integer targetMode = this.getOptional(null, BinaryStream::getLInt);
+        Integer targetMode;
+        if (this.protocol >= ProtocolInfo.v1_26_60) {
+            targetMode = this.getOptional(null, b -> b.getByte() & 0xff);
+        } else {
+            targetMode = this.getOptional(null, BinaryStream::getLInt);
+        }
         Vector2f angle = this.getOptional(null, BinaryStream::getVector2f);
         Float distance = this.getOptional(null, BinaryStream::getLFloat);
         return new CameraAimAssistPreset(identifier, AimAssistAction.values()[targetMode], angle, distance);

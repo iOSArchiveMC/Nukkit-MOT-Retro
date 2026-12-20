@@ -9,13 +9,17 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      # 仅 master 推送时填充，供 publish-snapshot 生成发行说明
+      # Populated on master pushes only; consumed by publish-snapshot for release notes
+      build_time: ${{ steps.time.outputs.time }}
 
     steps:
     - uses: actions/checkout@v6
-    - name: Set up JDK 17
+    - name: Set up JDK 21
       uses: actions/setup-java@v5
       with:
-        java-version: 17
+        java-version: 21
         distribution: 'temurin'
     - name: Cache Maven packages
       uses: actions/cache@v5
@@ -34,29 +38,113 @@ jobs:
     - name: Get Short SHA
       id: vars
       run: echo "sha_short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
-    - name: Format ChangeLog
-      id: get-changelog
-      if: success() && github.event_name == 'push' && github.repository == 'MemoriesOfTime/Nukkit-MOT' && contains(github.ref_name, 'master')
-      env:
-        CHANGELOG: ${{ github.event.commits[0].message }}
-      run: |
-        escaped=${CHANGELOG//$'\n'/\\n}
-        printf 'changelog=%s\n' "$escaped" >> "$GITHUB_OUTPUT"
     - name: Get Time
       id: time
       if: github.repository == 'MemoriesOfTime/Nukkit-MOT' && contains(github.ref_name, 'master')
-      run: printf 'time=%s\n' "$(TZ=Asia/Shanghai date '+%Y/%m/%d-%H:%M:%S')" >> "$GITHUB_OUTPUT"
-    # 推送到minebbs    
-    - name: Update MineBBS infomation
-      uses: fjogeleit/http-request-action@v2
-      continue-on-error: true
+      run: printf 'time=%s\n' "$(TZ=Asia/Shanghai git show -s --date=format-local:'%Y/%m/%d-%H:%M:%S' --format=%cd HEAD)" >> "$GITHUB_OUTPUT"
+    # 推送到minebbs；第三方服务任何故障只标记本步骤，不影响 CI 结果
+    # Push to MineBBS; third-party outages must only mark this step, never fail the job
+    - name: Update MineBBS information
       if: success() && github.event_name == 'push' && github.repository == 'MemoriesOfTime/Nukkit-MOT' && contains(github.ref_name, 'master')
-      with:
-        url: 'https://api.minebbs.com/api/openapi/v1/resources/5934/update'
-        method: 'POST'
-        customHeaders: '{"Authorization": "Bearer ${{ secrets.MINEBBS_API_KEY }}"}'
-        contentType: 'application/json'
-        data: '{"title": "${{ github.ref_name }}-${{ steps.vars.outputs.sha_short }}", "description": "${{ steps.get-changelog.outputs.changelog }}", "new_version": "${{ steps.time.outputs.time }}", "file_url": "https://motci.cn/job/Nukkit-MOT/"}'
-        escapeData: 'true'
-        preventFailureOnNoResponse: 'true'
-        ignoreStatusCodes: '400,404,401,403,500,502,503,504'
+      continue-on-error: true
+      env:
+        MINEBBS_API_KEY: ${{ secrets.MINEBBS_API_KEY }}
+        MINEBBS_RESOURCE_ID: '5934'
+        MINEBBS_FILE_URL: 'https://motci.cn/job/Nukkit-MOT/'
+        MINEBBS_VERSION: ${{ steps.time.outputs.time }}
+        MINEBBS_TITLE: ${{ github.ref_name }}-${{ steps.vars.outputs.sha_short }}
+        IDEMPOTENCY_BASE: ${{ github.sha }}
+      run: |
+        set -euo pipefail
+        base='https://open.minebbs.com/api/openapi/v1'
+        changelog=$(git log -1 --pretty=%B)
+
+        # API 恒返回 HTTP 200，真实结果在响应体 status 字段（2000 = 成功），必须读信封判断
+        # The API always answers HTTP 200; the real result lives in the body status field (2000 = OK)
+        post() {
+          local name="$1" path="$2" body="$3" resp status
+          if ! resp=$(curl -sS --fail-with-body --max-time 60 --retry 2 --retry-delay 5 \
+              -X POST "$base$path" \
+              -H "Authorization: Bearer $MINEBBS_API_KEY" \
+              -H "Content-Type: application/json" \
+              -H "Idempotency-Key: $IDEMPOTENCY_BASE-$name" \
+              --data "$body"); then
+            echo "::error::MineBBS $name request failed (transport or HTTP error)"
+            exit 1
+          fi
+          status=$(jq -r '.status // 0' <<<"$resp" 2>/dev/null) || status=0
+          if [ "$status" != 2000 ]; then
+            echo "::error::MineBBS $name failed: status=$status resp=$(tr '\n' ' ' <<<"$resp" | head -c 300)"
+            exit 1
+          fi
+          echo "MineBBS $name OK: $(jq -c '.data // {}' <<<"$resp")"
+        }
+
+        post "version" "/resources/$MINEBBS_RESOURCE_ID/versions" \
+          "$(jq -cn --arg v "$MINEBBS_VERSION" --arg f "$MINEBBS_FILE_URL" '{version_string: $v, file_url: $f}')"
+        post "update" "/resources/$MINEBBS_RESOURCE_ID/updates" \
+          "$(jq -cn --arg t "$MINEBBS_TITLE" --arg m "$changelog" '{title: $t, message: $m}')"
+
+  # 滚动快照发行：固定 tag 的单个 release，每次 master 推送覆盖同名资产。
+  # 复用 build 的产物，不额外跑 Maven；带版本号的 tag 仍由 maven-central 流程发布。
+  # Rolling snapshot release: one release under a fixed tag whose assets are clobbered on
+  # every master push. Reuses the build artifact instead of a second Maven run; versioned
+  # tags are still published by the maven-central workflow.
+  publish-snapshot:
+    needs: build
+    if: github.event_name == 'push' && github.repository == 'MemoriesOfTime/Nukkit-MOT' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    # 同一 release 的创建/覆盖串行化，避免并发 run 竞争建 release
+    # Serialize create/clobber on the shared release so concurrent runs cannot race
+    concurrency:
+      group: snapshot-release
+      cancel-in-progress: false
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v6
+        with:
+          name: Nukkit-MOT
+          path: dist
+
+      - name: Publish rolling snapshot release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: snapshot
+          BUILD_TIME: ${{ needs.build.outputs.build_time }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          short="${GITHUB_SHA:0:7}"
+          subject="${COMMIT_MESSAGE%%$'\n'*}"
+
+          # 版本号恒为 MOT-SNAPSHOT，资产名固定，下载 URL 因此稳定
+          # The project version is always MOT-SNAPSHOT, so asset names and URLs stay stable
+          test -f dist/Nukkit-MOT-SNAPSHOT.jar
+          (cd dist && sha256sum ./*.jar > SHA256SUMS)
+
+          notes=$(printf '%s\n' \
+            "Latest build from master; the assets below are overwritten on every push." \
+            "" \
+            "- Commit: \`$short\`" \
+            "- Built: ${BUILD_TIME:-unknown} (UTC+8)" \
+            "- Subject: $subject" \
+            "- Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            "" \
+            "- \`Nukkit-MOT-SNAPSHOT.jar\` — full build with all dependencies bundled, ready to run offline." \
+            "- \`Nukkit-MOT-SNAPSHOT-Lite.jar\` — much smaller download; on first start it downloads the runtime dependencies (checksum-verified) into \`lib/\` and then launches. The first start requires internet access.")
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes "$notes"
+          else
+            # tag 停在首次发布提交（资产与说明每次覆盖，源码归档仍指向该提交）
+            # The tag stays at the first publishing commit; assets and notes are overwritten,
+            # so the source archives keep pointing at that commit
+            gh release create "$TAG" --target "$GITHUB_SHA" --prerelease \
+              --title "Latest Snapshot (master)" --notes "$notes"
+          fi
+
+          gh release upload "$TAG" dist/*.jar dist/SHA256SUMS --clobber

@@ -13,6 +13,7 @@ import cn.nukkit.entity.passive.*;
 import cn.nukkit.entity.projectile.*;
 import cn.nukkit.entity.weather.EntityLightning;
 import cn.nukkit.network.protocol.types.EntityLink;
+import cn.nukkit.network.protocol.types.PassengerOfBlockArguments;
 import cn.nukkit.network.protocol.types.PropertySyncData;
 import cn.nukkit.utils.Binary;
 import lombok.ToString;
@@ -190,6 +191,22 @@ public class AddEntityPacket extends DataPacket {
         mapping.put(EntityHappyGhast.NETWORK_ID, "minecraft:happy_ghast");
         // v1_21_100
         mapping.put(EntityCopperGolem.NETWORK_ID, "minecraft:copper_golem");
+        // v1_19_10
+        mapping.put(EntityTraderLlama.NETWORK_ID, "minecraft:trader_llama");
+        // v1_21_130
+        mapping.put(EntityNautilus.NETWORK_ID, "minecraft:nautilus");
+        mapping.put(EntityZombieNautilus.NETWORK_ID, "minecraft:zombie_nautilus");
+        mapping.put(EntityParched.NETWORK_ID, "minecraft:parched");
+        mapping.put(EntityCamelHusk.NETWORK_ID, "minecraft:camel_husk");
+        // v1_26_20
+        mapping.put(EntitySulfurCube.NETWORK_ID, "minecraft:sulfur_cube");
+        // v1_26_40
+        mapping.put(EntityCushion.NETWORK_ID, "minecraft:cushion");
+        // v1_26_70
+        mapping.put(EntityFrostbite.NETWORK_ID, "minecraft:frostbite");
+        mapping.put(EntityIceBall.NETWORK_ID, "minecraft:ice_ball");
+        // technical / Education
+        mapping.put(EntityElderGuardianGhost.NETWORK_ID, "minecraft:elder_guardian_ghost");
     }
 
     @Override
@@ -226,6 +243,10 @@ public class AddEntityPacket extends DataPacket {
      * @since v557
      */
     public PropertySyncData properties = new PropertySyncData(new int[]{}, new float[]{});
+    /**
+     * @since v2225
+     */
+    public PassengerOfBlockArguments passengerOfBlockArguments;
 
     /**
      * 0.12 - 0.14.3 - 0.15.10
@@ -303,7 +324,7 @@ public class AddEntityPacket extends DataPacket {
         this.reset();
         if (this.protocol < ProtocolInfo.v1_2_0) {
             this.putEntityUniqueId(this.entityUniqueId);
-            this.putEntityUniqueId(this.entityRuntimeId);
+            this.putEntityRuntimeId(this.entityRuntimeId);
             this.putUnsignedVarInt(this.type);
             this.putVector3f(this.x, this.y, this.z);
             this.putVector3f(this.speedX, this.speedY, this.speedZ);
@@ -363,6 +384,10 @@ public class AddEntityPacket extends DataPacket {
         for (EntityLink link : links) {
             putEntityLink(protocol, link);
         }
+        if (protocol >= ProtocolInfo.v1_26_60) {
+            this.putOptionalNull(this.passengerOfBlockArguments,
+                    (stream, args) -> PassengerOfBlockArguments.put(stream, args, this.protocol));
+        }
     }
 
     private String getIdentifier() {
@@ -371,6 +396,22 @@ public class AddEntityPacket extends DataPacket {
         }
 
         // 版本回退：从新到旧，对旧版本客户端不认识的实体替换为已有实体
+        if (this.protocol < ProtocolInfo.v1_26_70) {
+            if (this.type == EntityFrostbite.NETWORK_ID) return "minecraft:zombie";
+            if (this.type == EntityIceBall.NETWORK_ID) return "minecraft:snowball";
+        }
+        if (this.protocol < ProtocolInfo.v1_26_40) {
+            if (this.type == EntityCushion.NETWORK_ID) return "minecraft:armor_stand";
+        }
+        if (this.protocol < ProtocolInfo.v1_26_20) {
+            if (this.type == EntitySulfurCube.NETWORK_ID) return "minecraft:slime";
+        }
+        if (this.protocol < ProtocolInfo.v1_21_130) {
+            if (this.type == EntityNautilus.NETWORK_ID) return "minecraft:squid";
+            if (this.type == EntityZombieNautilus.NETWORK_ID) return "minecraft:drowned";
+            if (this.type == EntityParched.NETWORK_ID) return "minecraft:skeleton";
+            if (this.type == EntityCamelHusk.NETWORK_ID) return "minecraft:zombie";
+        }
         if (this.protocol < ProtocolInfo.v1_21_100) {
             if (this.type == EntityCopperGolem.NETWORK_ID) return "minecraft:iron_golem";
         }
@@ -392,6 +433,9 @@ public class AddEntityPacket extends DataPacket {
         if (this.protocol < ProtocolInfo.v1_20_0_23) {
             if (this.type == EntitySniffer.NETWORK_ID) return "minecraft:pig";
             if (this.type == EntityCamel.NETWORK_ID) return "minecraft:horse";
+        }
+        if (this.protocol < ProtocolInfo.v1_19_10) {
+            if (this.type == EntityTraderLlama.NETWORK_ID) return "minecraft:llama";
         }
         if (this.protocol < ProtocolInfo.v1_19_0) {
             if (this.type == EntityChestBoat.NETWORK_ID) return "minecraft:boat";
@@ -415,6 +459,7 @@ public class AddEntityPacket extends DataPacket {
         }
         if (this.protocol < ProtocolInfo.v1_13_0) {
             if (this.type == EntityFox.NETWORK_ID) return "minecraft:wolf";
+            if (this.type == EntityElderGuardianGhost.NETWORK_ID) return "minecraft:elder_guardian";
         }
 
         // 从映射表查询最新标识符

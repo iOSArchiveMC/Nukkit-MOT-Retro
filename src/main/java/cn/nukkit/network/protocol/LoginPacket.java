@@ -426,6 +426,10 @@ public class LoginPacket extends DataPacket {
                 skin.setCapeOnClassic(skinToken.get("CapeOnClassicSkin").getAsBoolean());
             }
 
+            if (skinToken.has("ProfileHash")) {
+                skin.setProfileHash(skinToken.get("ProfileHash").getAsString());
+            }
+
             if (skinToken.has("SkinResourcePatch")) {
                 skin.setSkinResourcePatch(new String(Base64.getDecoder().decode(skinToken.get("SkinResourcePatch").getAsString()), StandardCharsets.UTF_8));
             }
@@ -475,6 +479,13 @@ public class LoginPacket extends DataPacket {
                 if (bloom.length <= skin.getSkinData().data.length) {
                     skin.setBloomData(bloom);
                 }
+            }
+        }
+
+        if (protocol_ < ProtocolInfo.v1_2_0) {
+            String skinId = skin.getSkinId();
+            if ("Standard_CustomSlim".equals(skinId) || "Standard_Alex".equals(skinId)) {
+                skin.setGeometryName("geometry.humanoid.customSlim");
             }
         }
     }

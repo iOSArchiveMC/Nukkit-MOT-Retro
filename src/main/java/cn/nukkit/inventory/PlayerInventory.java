@@ -10,9 +10,14 @@ import cn.nukkit.entity.EntityHumanType;
 import cn.nukkit.event.entity.EntityArmorChangeEvent;
 import cn.nukkit.event.entity.EntityInventoryChangeEvent;
 import cn.nukkit.event.player.PlayerItemHeldEvent;
+import cn.nukkit.event.player.PlayerOffhandInventoryChangeEvent;
 import cn.nukkit.item.Item;
 import cn.nukkit.item.ItemBlock;
+import cn.nukkit.item.ItemCrossbow;
+import cn.nukkit.item.ItemDurable;
 import cn.nukkit.item.ItemMap;
+import cn.nukkit.item.ItemSpear;
+import cn.nukkit.network.process.UsingItemReceive;
 import cn.nukkit.network.protocol.*;
 import cn.nukkit.network.protocol.types.ContainerIds;
 import cn.nukkit.network.protocol.types.inventory.ContainerSlotType;
@@ -20,10 +25,14 @@ import cn.nukkit.network.protocol.types.inventory.ContainerType;
 import cn.nukkit.network.protocol.types.inventory.FullContainerName;
 import cn.nukkit.network.protocol.v113.ContainerSetContentPacket_v113;
 import cn.nukkit.network.protocol.v113.ContainerSetSlotPacket_v113;
+import cn.nukkit.network.protocol.v113.ContainerSetContentPacket_v113;
+import cn.nukkit.network.protocol.v113.ContainerSetSlotPacket_v113;
 import cn.nukkit.network.protocol.v70.ContainerSetContentPacket;
+import org.jetbrains.annotations.ApiStatus;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Objects;
 
 /**
  * @author MagicDroidX
@@ -32,6 +41,10 @@ import java.util.Collection;
 public class PlayerInventory extends BaseInventory {
 
     protected int itemInHandIndex = 0;
+    private long heldItemRevision;
+    private int pendingUseSlot = -1;
+    private int pendingUseTick;
+    private boolean crossbowChangeInProgress;
 
     public PlayerInventory(EntityHumanType player) {
         super(player, InventoryType.PLAYER);
@@ -83,7 +96,7 @@ public class PlayerInventory extends BaseInventory {
             }
         }
 
-        this.setHeldItemIndex(slot, false);
+        this.setHeldItemIndex(slot, false, true);
         return true;
     }
 
@@ -107,8 +120,12 @@ public class PlayerInventory extends BaseInventory {
     }
 
     public void setHeldItemIndex(int index, boolean send) {
+        this.setHeldItemIndex(index, send, false);
+    }
+
+    private void setHeldItemIndex(int index, boolean send, boolean fromClient) {
         if (index >= 0 && index < this.getHotbarSize()) {
-            this.itemInHandIndex = index;
+            this.updateHeldItemIndex(index, fromClient);
 
             if (this.getHolder() instanceof Player && send) {
                 this.sendHeldItem((Player) this.getHolder());
@@ -118,6 +135,40 @@ public class PlayerInventory extends BaseInventory {
         }
     }
 
+    private void updateHeldItemIndex(int index, boolean fromClient) {
+        if (this.itemInHandIndex != index) {
+            if (this.getHolder() instanceof Player player) {
+                if (!fromClient || !this.keepUseUntilTickEnd(player, index)) {
+                    this.pendingUseSlot = -1;
+                    player.setUsingItem(false);
+                }
+            }
+            this.itemInHandIndex = index;
+            this.heldItemRevision++;
+        }
+    }
+
+    private boolean keepUseUntilTickEnd(Player player, int index) {
+        if (player.getStartActionTick() < 0 || player.isJavaClient()) {
+            return false;
+        }
+        int tick = player.getServer().getTick();
+        if (player.isUsingItem()) {
+            Item held = this.getItemInHandFast();
+            if (!UsingItemReceive.isHoldToUseItem(held) || held instanceof ItemSpear || held instanceof ItemCrossbow) {
+                return false;
+            }
+            this.pendingUseSlot = this.itemInHandIndex;
+            this.pendingUseTick = tick;
+        } else if (this.pendingUseSlot < 0 || this.pendingUseTick != tick) {
+            return false;
+        }
+        if (index == this.pendingUseSlot) {
+            this.pendingUseSlot = -1;
+        }
+        return true;
+    }
+
     public Item getItemInHand() {
         Item item = this.getItem(this.itemInHandIndex);
         if (item != null) {
@@ -125,6 +176,121 @@ public class PlayerInventory extends BaseInventory {
         } else {
             return new ItemBlock(Block.get(BlockID.AIR), 0, 0);
         }
+    }
+
+    @ApiStatus.Internal
+    public long getHeldItemRevision() {
+        return this.heldItemRevision;
+    }
+
+    /**
+     * 事件通过后同时提交弩与弹药，将弩元数据回写到 after。
+     * <p>
+     * Commits both slots after event approval and copies crossbow metadata back to after.
+     */
+    @ApiStatus.Internal
+    public boolean commitCrossbowChange(long revision, ItemCrossbow before, ItemCrossbow after,
+                                        BaseInventory ammunitionInventory, int ammunitionSlot) {
+        if (this.crossbowChangeInProgress || !(this.getHolder() instanceof Player player)
+                || !player.isConnected() || !player.spawned || !player.isAlive() || player.isSpectator()
+                || revision != this.heldItemRevision || !before.equalsExact(this.getItemInHand())) {
+            return false;
+        }
+        int heldSlot = this.itemInHandIndex;
+        var level = player.getLevel();
+        int gamemode = player.getGamemode();
+        long inputGeneration = player.getCrossbowInputGeneration();
+        Item replacement = after.isNull() ? Item.AIR_ITEM.clone() : after.clone();
+        Item ammunition = null;
+        Item remaining = null;
+        Item ammunitionIdentity = null;
+        if (ammunitionInventory != null) {
+            if ((ammunitionInventory != this && ammunitionInventory != player.getOffhandInventory())
+                    || ammunitionSlot < 0 || ammunitionSlot >= ammunitionInventory.getSize()
+                    || (ammunitionInventory == this && ammunitionSlot == heldSlot)) {
+                return false;
+            }
+            ammunition = ammunitionInventory.getItem(ammunitionSlot);
+            if (ammunition.isNull() || !ammunition.equals(after.getChargedItem())) {
+                return false;
+            }
+            ammunitionIdentity = ammunitionInventory.getItemFast(ammunitionSlot);
+            remaining = ammunition.clone();
+            remaining.setCount(remaining.getCount() - 1);
+            if (remaining.isNull()) remaining = Item.AIR_ITEM.clone();
+        }
+
+        this.crossbowChangeInProgress = true;
+        try {
+            EntityInventoryChangeEvent heldEvent = new EntityInventoryChangeEvent(
+                    player, before.clone(), replacement.clone(), heldSlot);
+            player.getServer().getPluginManager().callEvent(heldEvent);
+            if (heldEvent.isCancelled() || !preservesCrossbowState(replacement, heldEvent.getNewItem())) {
+                return false;
+            }
+            // 保留服务端弩实例上的装填冷却，仅采纳事件修改的元数据。
+            // Keep the server crossbow's charge cooldown while accepting event metadata.
+            replacement.setCompoundTag(heldEvent.getNewItem().getCompoundTag().clone());
+            if (ammunitionInventory != null) {
+                EntityInventoryChangeEvent ammoEvent = new EntityInventoryChangeEvent(
+                        player, ammunition.clone(), remaining.clone(), ammunitionSlot);
+                player.getServer().getPluginManager().callEvent(ammoEvent);
+                if (ammoEvent.isCancelled() || !preservesStack(remaining, ammoEvent.getNewItem())) {
+                    return false;
+                }
+                remaining.setCompoundTag(ammoEvent.getNewItem().getCompoundTag().clone());
+                if (ammunitionInventory == player.getOffhandInventory()) {
+                    PlayerOffhandInventoryChangeEvent offhandEvent = new PlayerOffhandInventoryChangeEvent(
+                            player, ammunition.clone(), remaining.clone());
+                    player.getServer().getPluginManager().callEvent(offhandEvent);
+                    if (offhandEvent.isCancelled() || !preservesStack(remaining, offhandEvent.getNewItem())) {
+                        return false;
+                    }
+                    remaining.setCompoundTag(offhandEvent.getNewItem().getCompoundTag().clone());
+                }
+            }
+            if (!player.isConnected() || !player.spawned || !player.isAlive() || player.getGamemode() != gamemode
+                    || player.getCrossbowInputGeneration() != inputGeneration
+                    || player.getLevel() != level || heldSlot != this.itemInHandIndex
+                    || revision != this.heldItemRevision || !before.equalsExact(this.getItemInHand())
+                    || (ammunitionInventory != null
+                    && (ammunitionIdentity != ammunitionInventory.getItemFast(ammunitionSlot)
+                    || !ammunition.equalsExact(ammunitionInventory.getItem(ammunitionSlot))))) {
+                return false;
+            }
+
+            // 两处写入必须先于通知，通知可能同步调用插件。
+            // Both writes precede notifications, which can synchronously invoke plugins.
+            if (!replacement.isNull()) after.setCompoundTag(replacement.getCompoundTag().clone());
+            if (!replacement.isNull() && replacement.getStackNetId() == 0) replacement.autoAssignStackNetworkId();
+            if (remaining != null && !remaining.isNull() && remaining.getStackNetId() == 0) remaining.autoAssignStackNetworkId();
+            if (replacement.isNull()) this.slots.remove(heldSlot);
+            else this.slots.put(heldSlot, replacement);
+            if (ammunitionInventory != null) {
+                if (remaining.isNull()) ammunitionInventory.slots.remove(ammunitionSlot);
+                else ammunitionInventory.slots.put(ammunitionSlot, remaining);
+            }
+            this.onSlotChange(heldSlot, before, true);
+            if (ammunitionInventory != null) {
+                ammunitionInventory.onSlotChange(ammunitionSlot, ammunition, true);
+            }
+            return true;
+        } finally {
+            this.crossbowChangeInProgress = false;
+        }
+    }
+
+    private static boolean preservesCrossbowState(Item expected, Item proposed) {
+        return preservesStack(expected, proposed) && (expected.isNull()
+                || (proposed instanceof ItemCrossbow
+                && Objects.equals(expected.getNamedTagEntry("chargedItem"), proposed.getNamedTagEntry("chargedItem"))
+                && Objects.equals(expected.getNamedTagEntry("Charged"), proposed.getNamedTagEntry("Charged"))
+                && Objects.equals(expected.getNamedTagEntry("launchCount"), proposed.getNamedTagEntry("launchCount"))));
+    }
+
+    private static boolean preservesStack(Item expected, Item proposed) {
+        return proposed != null && expected.getCount() == proposed.getCount()
+                && expected.equals(proposed, true, false);
     }
 
     public Item getItemInHandFast() {
@@ -140,6 +306,16 @@ public class PlayerInventory extends BaseInventory {
         return this.setItem(this.itemInHandIndex, item);
     }
 
+    /**
+     * 仅在事件回调未更换手持物时提交更新。
+     * <p>
+     * Commits an update only if event listeners left the held item in place.
+     */
+    @ApiStatus.Internal
+    public boolean setItemInHandIfUnchanged(Item item, long revision) {
+        return this.heldItemRevision == revision && this.setItem(this.itemInHandIndex, item, true, revision);
+    }
+
     public int getHeldItemSlot() {
         return this.itemInHandIndex;
     }
@@ -149,7 +325,7 @@ public class PlayerInventory extends BaseInventory {
             return;
         }
 
-        this.itemInHandIndex = slot;
+        this.updateHeldItemIndex(slot, false);
 
         if (this.getHolder() instanceof Player) {
             this.sendHeldItem((Player) this.getHolder());
@@ -195,6 +371,26 @@ public class PlayerInventory extends BaseInventory {
     @Override
     public void onSlotChange(int index, Item before, boolean send) {
         EntityHuman holder = this.getHolder();
+        if (index == this.pendingUseSlot && holder instanceof Player player) {
+            this.pendingUseSlot = -1;
+            if (player.getStartActionTick() >= 0 && !player.isUsingItem()) {
+                player.setUsingItem(false);
+            }
+        }
+        if (index == this.itemInHandIndex) {
+            this.heldItemRevision++;
+            if (holder instanceof Player player) {
+                player.resetCrossbowInputState();
+                if (player.getStartActionTick() >= 0 && UsingItemReceive.isHoldToUseItem(before)) {
+                    // A durability write is still the same hold. A replacement cannot inherit it.
+                    Item after = this.getItemInHand();
+                    if (!UsingItemReceive.isHoldToUseItem(after)
+                            || !before.equals(after, !(before instanceof ItemDurable), false)) {
+                        player.setUsingItem(false);
+                    }
+                }
+            }
+        }
         if (holder instanceof Player && !((Player) holder).spawned) {
             return;
         }
@@ -202,6 +398,9 @@ public class PlayerInventory extends BaseInventory {
         if (index >= this.getSize()) {
             this.sendArmorSlot(index, this.getViewers());
             this.sendArmorSlot(index, this.getHolder().getViewers().values());
+            if (holder instanceof Player player) {
+                player.sendKnockBackResistanceAttribute();
+            }
         } else {
             super.onSlotChange(index, before, send);
         }
@@ -278,10 +477,14 @@ public class PlayerInventory extends BaseInventory {
 
     @Override
     public boolean setItem(int index, Item item, boolean send) {
+        return this.setItem(index, item, send, -1);
+    }
+
+    private boolean setItem(int index, Item item, boolean send, long expectedHeldRevision) {
         if (index < 0 || index >= this.size) {
             return false;
         } else if (item.getId() == 0 || item.getCount() <= 0) {
-            return this.clear(index, send);
+            return expectedHeldRevision < 0 ? this.clear(index, send) : this.clear(index, send, expectedHeldRevision);
         }
 
         if (index >= this.getSize()) { // Armor change
@@ -302,6 +505,9 @@ public class PlayerInventory extends BaseInventory {
             item = ev.getNewItem();
         }
 
+        if (expectedHeldRevision >= 0 && this.heldItemRevision != expectedHeldRevision) {
+            return false;
+        }
         if (item instanceof cn.nukkit.item.ItemBundle bundle) {
             ensureUniqueBundleId(index, bundle);
         }
@@ -318,6 +524,10 @@ public class PlayerInventory extends BaseInventory {
 
     @Override
     public boolean clear(int index, boolean send) {
+        return this.clear(index, send, -1);
+    }
+
+    private boolean clear(int index, boolean send, long expectedHeldRevision) {
         Item old = this.slots.get(index);
         if (old != null) {
             Item item = new ItemBlock(Block.get(BlockID.AIR), null, 0);
@@ -347,6 +557,9 @@ public class PlayerInventory extends BaseInventory {
                 item = ev.getNewItem();
             }
 
+            if (expectedHeldRevision >= 0 && this.heldItemRevision != expectedHeldRevision) {
+                return false;
+            }
             if (item.getId() != Item.AIR) {
                 this.slots.put(index, item.clone());
             } else {
@@ -616,12 +829,17 @@ public class PlayerInventory extends BaseInventory {
 
         if (p.protocol < 407) {
             if (p.protocol < ProtocolInfo.v1_2_0) {
+                // 1.1.x 仅创造模式下发创造列表，其余模式保留客户端内置列表。
+                // Only creative 1.1.x clients get the list; other modes keep the built-in one.
+                if (!p.isCreative()) {
+                    return;
+                }
                 ContainerSetContentPacket_v113 pk = new ContainerSetContentPacket_v113();
                 pk.windowid = ContainerSetContentPacket_v113.SPECIAL_CREATIVE;
                 pk.eid = p.getId();
-                if (!p.isSpectator()) {
-                    pk.slots = Item.getCreativeItems(p.getGameVersion()).toArray(Item.EMPTY_ARRAY);
-                }
+                // 1.1.x 解析不了的物品已由 getCreativeItems 按 isSupportedOn 过滤。
+                // Items a 1.1.x client cannot parse are already filtered by isSupportedOn.
+                pk.slots = Item.getCreativeItems(p.getGameVersion()).toArray(Item.EMPTY_ARRAY);
                 p.dataPacket(pk);
             } else {
                 InventoryContentPacket pk = new InventoryContentPacket();

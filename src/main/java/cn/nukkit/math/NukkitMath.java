@@ -56,13 +56,15 @@ public class NukkitMath {
     }
 
     public static int floorDouble(double n) {
+        if (n <= Integer.MIN_VALUE || n >= Integer.MAX_VALUE) throw new IllegalArgumentException("double to int overflow: " + n);
         int i = (int) n;
         return n >= i ? i : i - 1;
     }
 
     public static int ceilDouble(double n) {
-        int i = (int) (n + 1);
-        return n >= i ? i : i - 1;
+        if (n <= Integer.MIN_VALUE || n >= Integer.MAX_VALUE) throw new IllegalArgumentException("double to int overflow: " + n);
+        int i = (int) n;
+        return n > i ? i + 1 : i;
     }
 
     public static int floorFloat(float n) {
@@ -71,8 +73,9 @@ public class NukkitMath {
     }
 
     public static int ceilFloat(float n) {
-        int i = (int) (n + 1);
-        return n >= i ? i : i - 1;
+        int i = (int) n;
+        // A float can exceed the integer range; keep the narrowing conversion saturated.
+        return n > i && i < Integer.MAX_VALUE ? i + 1 : i;
     }
 
     public static int randomRange(NukkitRandom random) {
@@ -80,7 +83,10 @@ public class NukkitMath {
     }
 
     public static int randomRange(NukkitRandom random, int start) {
-        return randomRange(random, 0, 0x7fffffff);
+        long width = (long) Integer.MAX_VALUE - start + 1;
+        // Negative starts need all 32 random bits to reach the upper half of the range.
+        long value = start < 0 ? Integer.toUnsignedLong(random.nextSignedInt()) : random.nextInt();
+        return (int) (start + value % width);
     }
 
     public static int randomRange(NukkitRandom random, int start, int end) {

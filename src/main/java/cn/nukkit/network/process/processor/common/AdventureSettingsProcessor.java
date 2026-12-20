@@ -1,6 +1,7 @@
 package cn.nukkit.network.process.processor.common;
 
 import cn.nukkit.AdventureSettings;
+import cn.nukkit.GameVersion;
 import cn.nukkit.Player;
 import cn.nukkit.PlayerHandle;
 import cn.nukkit.event.player.PlayerKickEvent;
@@ -23,7 +24,7 @@ public class AdventureSettingsProcessor extends DataPacketProcessor<AdventureSet
     @Override
     public void handle(@NotNull PlayerHandle playerHandle, @NotNull AdventureSettingsPacket pk) {
         Player player = playerHandle.player;
-        if (pk.entityUniqueId != player.getId()) {
+        if (player.protocol >= ProtocolInfo.v1_2_0 && pk.entityUniqueId != player.getId()) {
             return;
         }
         if (!player.getServer().getAllowFlight() && pk.getFlag(AdventureSettingsPacket.FLYING) && !player.getAdventureSettings().get(AdventureSettings.Type.ALLOW_FLIGHT)
@@ -54,7 +55,7 @@ public class AdventureSettingsProcessor extends DataPacketProcessor<AdventureSet
     }
 
     @Override
-    public boolean isSupported(int protocol) {
-        return protocol >= ProtocolInfo.v1_1_0 && protocol < ProtocolInfo.v1_19_30_23;
+    public boolean isSupported(GameVersion gameVersion) {
+        return gameVersion.getProtocol() >= ProtocolInfo.v1_1_0 && gameVersion.getProtocol() < ProtocolInfo.v1_19_30_23;
     }
 }

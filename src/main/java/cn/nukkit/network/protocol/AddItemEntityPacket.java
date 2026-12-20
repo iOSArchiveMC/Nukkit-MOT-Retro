@@ -76,11 +76,7 @@ public class AddItemEntityPacket extends DataPacket {
         }
         this.reset();
         this.putEntityUniqueId(this.entityUniqueId);
-        if (protocol < ProtocolInfo.v1_2_0) {
-            this.putEntityUniqueId(this.entityRuntimeId);
-        } else {
-            this.putEntityRuntimeId(this.entityRuntimeId);
-        }
+        this.putEntityRuntimeId(this.entityRuntimeId);
         this.putSlot(gameVersion, this.item);
         this.putVector3f(this.x, this.y, this.z);
         this.putVector3f(this.speedX, this.speedY, this.speedZ);

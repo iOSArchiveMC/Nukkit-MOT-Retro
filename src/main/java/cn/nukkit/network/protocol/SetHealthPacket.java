@@ -44,6 +44,7 @@ public class SetHealthPacket extends DataPacket {
             this.putUnsignedVarInt(this.health);
         }
         this.reset();
-        this.putUnsignedVarInt(this.health);
+        // signed zigzag varint on the wire (CB writeInt) even though health is non-negative
+        this.putVarInt(this.health);
     }
 }

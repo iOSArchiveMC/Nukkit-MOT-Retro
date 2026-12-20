@@ -125,6 +125,19 @@ public class Binary {
 
         boolean skipVector3f = protocol < ProtocolInfo.v1_8_0;
 
+        long dataFlagsOverride = 0L;
+        boolean hasDataFlagsOverride = false;
+        if (protocol < ProtocolInfo.v1_2_0) {
+            EntityData alwaysShowNametag = map.get(Entity.DATA_ALWAYS_SHOW_NAMETAG);
+            EntityData dataFlags = map.get(Entity.DATA_FLAGS);
+            if (alwaysShowNametag instanceof ByteEntityData byteData && byteData.getData() != 0
+                    && dataFlags instanceof LongEntityData longData
+                    && (longData.getData() & (1L << Entity.DATA_FLAG_ALWAYS_SHOW_NAMETAG)) == 0) {
+                dataFlagsOverride = longData.getData() | (1L << Entity.DATA_FLAG_ALWAYS_SHOW_NAMETAG);
+                hasDataFlagsOverride = true;
+            }
+        }
+
         int writtenCount = 0;
         BinaryStream entryStream = new BinaryStream();
         java.util.Set<Integer> writtenKeys = new java.util.HashSet<>();
@@ -206,10 +219,12 @@ public class Binary {
                         int display = ((IntEntityData) d).getData();
                         if (display == 0) {
                             entryStream.putVarInt(0);
-                        } else {
+                        } else if (protocol >= ProtocolInfo.v1_2_13) {
                             int legacyId = display & 0xFFFF;
                             int meta = (display >> 16) & 0xFFFF;
                             entryStream.putVarInt(GlobalBlockPalette.getOrCreateRuntimeId(gameVersion, legacyId, meta));
+                        } else {
+                            entryStream.putVarInt(display);
                         }
                     } else {
                         entryStream.putVarInt(((IntEntityData) d).getData());
@@ -251,7 +266,7 @@ public class Binary {
                             dataVersions = ((LongEntityData) d).dataVersions;
                             if (dataVersions != null && dataVersions.length == 3) {
                                 if (protocol < ProtocolInfo.v1_2_13) {
-                                    entryStream.putVarLong(dataVersions[0]);
+                                    entryStream.putVarLong(hasDataFlagsOverride ? dataVersions[0] | (1L << Entity.DATA_FLAG_ALWAYS_SHOW_NAMETAG) : dataVersions[0]);
                                 }else if (protocol < ProtocolInfo.v1_7_0) {
                                     entryStream.putVarLong(dataVersions[1]);
                                 }else {
@@ -273,7 +288,7 @@ public class Binary {
                             }
                         }
                     }
-                    entryStream.putVarLong(((LongEntityData) d).getData());
+                    entryStream.putVarLong(id == Entity.DATA_FLAGS && hasDataFlagsOverride ? dataFlagsOverride : ((LongEntityData) d).getData());
                     break;
                 case Entity.DATA_TYPE_VECTOR3F:
                     Vector3fEntityData v3data = (Vector3fEntityData) d;
@@ -441,7 +456,7 @@ public class Binary {
     }
 
     public static boolean readBool(byte b) {
-        return b == 0;
+        return b != 0;
     }
 
     public static byte writeBool(boolean b) {
@@ -449,7 +464,7 @@ public class Binary {
     }
 
     public static int readSignedByte(byte b) {
-        return b & 0xFF;
+        return b;
     }
 
     public static byte writeByte(byte b) {

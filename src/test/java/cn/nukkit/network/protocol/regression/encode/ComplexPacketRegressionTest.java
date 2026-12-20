@@ -12,7 +12,9 @@ import cn.nukkit.network.protocol.mapping.LevelSoundEventMap;
 import cn.nukkit.network.protocol.regression.AbstractPacketRegressionTest;
 import cn.nukkit.network.protocol.types.*;
 import cn.nukkit.network.protocol.types.camera.CameraFadeInstruction;
+import cn.nukkit.network.protocol.types.camera.CameraFovInstruction;
 import cn.nukkit.network.protocol.types.camera.CameraPreset;
+import cn.nukkit.network.protocol.types.camera.CameraSplineInstruction;
 import org.cloudburstmc.protocol.bedrock.data.SoundEvent;
 import org.cloudburstmc.protocol.common.util.OptionalBoolean;
 import org.junit.jupiter.api.BeforeAll;
@@ -341,7 +343,10 @@ public class ComplexPacketRegressionTest extends AbstractPacketRegressionTest {
     @Test
     void testLevelSoundEventV1001EncodesCompleteCloudburstSoundNameSet() {
         java.util.List<String> nukkitNames = new java.util.ArrayList<>();
-        for (int sound = LevelSoundEventPacket.SOUND_ITEM_USE_ON; sound < LevelSoundEventPacket.SOUND_UNDEFINED; sound++) {
+        // v1_26_30 的 Cloudburst codec 不包含 1.26.70 起新增的声音（614+），只比对到该边界之前
+        // CB's v1_26_30 codec predates the 1.26.70 sounds (614+); compare only below that boundary
+        int lastSoundKnownAtV1001 = LevelSoundEventPacket.SOUND_CONVERT_TO_FROSTBITE;
+        for (int sound = LevelSoundEventPacket.SOUND_ITEM_USE_ON; sound < lastSoundKnownAtV1001; sound++) {
             String name = encodeLevelSoundEventName(ProtocolInfo.v1_26_30, sound);
             if (!"undefined".equals(name)) {
                 nukkitNames.add(name);
@@ -354,11 +359,28 @@ public class ComplexPacketRegressionTest extends AbstractPacketRegressionTest {
         assertTrue(duplicateNames.isEmpty(), "Duplicate LevelSoundEventPacket v1001 sound names: " + duplicateNames);
 
         java.util.Set<String> nukkitNameSet = new java.util.TreeSet<>(nukkitNames);
-        java.util.Set<String> cloudburstNameSet = java.util.Arrays.stream(SoundEvent.values())
-                .map(SoundEvent::getSerializeName)
-                .filter(name -> !"undefined".equals(name))
-                .collect(java.util.stream.Collectors.toCollection(java.util.TreeSet::new));
-        assertEquals(cloudburstNameSet, nukkitNameSet);
+        // 用 v1_26_30 codec 注册的 TypeMap 而非全局 SoundEvent 枚举：Beta15 起枚举包含
+        // 1.26.70 新增声音，但不属于 v1001 / use the v1_26_30 codec's TypeMap instead of the
+        // global SoundEvent enum, which now contains 1.26.70-only sounds
+        var serializer = (org.cloudburstmc.protocol.bedrock.codec.v332.serializer.LevelSoundEventSerializer_v332)
+                cn.nukkit.network.protocol.regression.ProtocolCodecMapping
+                        .getCodec(ProtocolInfo.v1_26_30)
+                        .getPacketDefinition(org.cloudburstmc.protocol.bedrock.packet.LevelSoundEventPacket.class)
+                        .getSerializer();
+        java.util.Set<String> cloudburstNameSet = new java.util.TreeSet<>();
+        serializer.getTypeMap().forEach((id, sound) -> {
+            String name = sound.getSerializeName();
+            if (!"undefined".equals(name)) {
+                cloudburstNameSet.add(name);
+            }
+        });
+        // Nukkit 的名称表是全局的（可写出晚于 v1001 的名称，如 1.26.40 的 mount），
+        // 因此只要求 v1001 codec 的全部名称均可编码，允许 Nukkit 多出更新版本的名字
+        // Nukkit's name table is global (it can emit names newer than v1001, e.g. mount
+        // from 1.26.40), so require full v1001 codec coverage and allow the extras
+        java.util.Set<String> missing = new java.util.TreeSet<>(cloudburstNameSet);
+        missing.removeAll(nukkitNameSet);
+        assertTrue(missing.isEmpty(), "Missing v1001 Cloudburst sound names: " + missing);
     }
 
     private void assertLevelSoundEventEncodesTo(int protocolVersion, int sound, SoundEvent expectedSound) {
@@ -935,7 +957,8 @@ public class ComplexPacketRegressionTest extends AbstractPacketRegressionTest {
         nukkitPacket.mapId = 1;
         nukkitPacket.dimensionId = 0;
         nukkitPacket.isLocked = false;
-        nukkitPacket.origin = new BlockVector3(0, 0, 0);
+        // non-zero + negative origin: zigzag vs unsigned block-position encodings differ here
+        nukkitPacket.origin = new BlockVector3(10, 64, -5);
         nukkitPacket.scale = 4;
         nukkitPacket.eids = new long[]{10L};
         nukkitPacket.encode();
@@ -945,6 +968,11 @@ public class ComplexPacketRegressionTest extends AbstractPacketRegressionTest {
 
         assertEquals(1L, cbPacket.getUniqueMapId());
         assertEquals(Byte.valueOf((byte) 4), cbPacket.getScale());
+        if (protocolVersion >= ProtocolInfo.v1_19_20) {
+            assertEquals(10, cbPacket.getOrigin().getX());
+            assertEquals(64, cbPacket.getOrigin().getY());
+            assertEquals(-5, cbPacket.getOrigin().getZ());
+        }
     }
 
     static Stream<Arguments> versionsFrom544() {
@@ -962,7 +990,7 @@ public class ComplexPacketRegressionTest extends AbstractPacketRegressionTest {
         nukkitPacket.mapId = 2;
         nukkitPacket.dimensionId = 0;
         nukkitPacket.isLocked = true;
-        nukkitPacket.origin = new BlockVector3(100, 64, 200);
+        nukkitPacket.origin = new BlockVector3(100, 64, -200);
         nukkitPacket.scale = 1;
 
         var tracked = new ClientboundMapItemDataPacket.MapTrackedObject();
@@ -987,6 +1015,14 @@ public class ComplexPacketRegressionTest extends AbstractPacketRegressionTest {
 
         assertEquals(2, cbPacket.getUniqueMapId());
         assertTrue(cbPacket.isLocked());
+        assertEquals(100, cbPacket.getOrigin().getX());
+        assertEquals(64, cbPacket.getOrigin().getY());
+        assertEquals(-200, cbPacket.getOrigin().getZ());
+        assertEquals(1, cbPacket.getDecorations().size());
+        var cbDecoration = cbPacket.getDecorations().get(0);
+        assertEquals(8, cbDecoration.getRotation());
+        assertEquals(10, cbDecoration.getXOffset());
+        assertEquals(20, cbDecoration.getYOffset());
     }
 
     @Test
@@ -1137,6 +1173,70 @@ public class ComplexPacketRegressionTest extends AbstractPacketRegressionTest {
 
         assertTrue(cbPacket.getClear().isPresent());
         assertTrue(cbPacket.getClear().getAsBoolean());
+    }
+
+    static Stream<Arguments> versionsFrom827() {
+        return filteredVersions(ProtocolInfo.v1_21_100);
+    }
+
+    @ParameterizedTest(name = "CameraInstructionPacket v{0} (fov)")
+    @MethodSource("versionsFrom827")
+    void testCameraInstructionPacketFov(int protocolVersion) {
+        var nukkitPacket = new CameraInstructionPacket();
+        nukkitPacket.protocol = protocolVersion;
+        nukkitPacket.gameVersion = cn.nukkit.GameVersion.byProtocol(protocolVersion, false);
+        nukkitPacket.setFovInstruction(new CameraFovInstruction(85.0f, 0.5f,
+                cn.nukkit.network.protocol.types.camera.CameraEase.EASE_IN_QUAD, true));
+        nukkitPacket.encode();
+
+        var cbPacket = crossDecode(nukkitPacket,
+                org.cloudburstmc.protocol.bedrock.packet.CameraInstructionPacket.class);
+
+        assertEquals(85.0f, cbPacket.getFovInstruction().getFov(), 0.001f);
+        assertEquals(0.5f, cbPacket.getFovInstruction().getEaseTime(), 0.001f);
+        // v944+ carries the ease as serialize name; ordinal 6 must not leak through as a wrong name
+        assertEquals(org.cloudburstmc.protocol.bedrock.data.camera.CameraEase.EASE_IN_QUAD,
+                cbPacket.getFovInstruction().getEaseType());
+        assertTrue(cbPacket.getFovInstruction().isClear());
+    }
+
+    @ParameterizedTest(name = "CameraInstructionPacket v{0} (spline)")
+    @MethodSource("versionsFrom859")
+    void testCameraInstructionPacketSpline(int protocolVersion) {
+        var nukkitPacket = new CameraInstructionPacket();
+        nukkitPacket.protocol = protocolVersion;
+        nukkitPacket.gameVersion = cn.nukkit.GameVersion.byProtocol(protocolVersion, false);
+        nukkitPacket.setSplineInstruction(new CameraSplineInstruction(
+                2.0f,
+                cn.nukkit.network.protocol.types.camera.CameraSplineType.CATMULL_ROM,
+                java.util.List.of(),
+                java.util.List.of(new CameraSplineInstruction.SplineProgressOption(0.5f, 1.0f,
+                        cn.nukkit.network.protocol.types.camera.CameraEase.SPRING)),
+                java.util.List.of(new CameraSplineInstruction.SplineRotationOption(new Vector3f(10f, 20f, 30f), 0.25f,
+                        cn.nukkit.network.protocol.types.camera.CameraEase.EASE_IN_QUAD)),
+                "main_menu", true));
+        nukkitPacket.encode();
+
+        var cbPacket = crossDecode(nukkitPacket,
+                org.cloudburstmc.protocol.bedrock.packet.CameraInstructionPacket.class);
+
+        var cbSpline = cbPacket.getSplineInstruction();
+        assertNotNull(cbSpline);
+        assertEquals(2.0f, cbSpline.getTotalTime(), 0.001f);
+        assertEquals(1, cbSpline.getProgressKeyFrames().size());
+        var cbProgress = cbSpline.getProgressKeyFrames().get(0);
+        assertEquals(0.5f, cbProgress.getValue(), 0.001f);
+        assertEquals(1.0f, cbProgress.getTime(), 0.001f);
+        var cbRotation = cbSpline.getRotationOption().get(0);
+        assertEquals(10.0f, cbRotation.getKeyFrameValues().getX(), 0.001f);
+        assertEquals(0.25f, cbRotation.getKeyFrameTimes(), 0.001f);
+        if (protocolVersion >= ProtocolInfo.v1_26_0) {
+            // v924+ carries eases plus identifier/json; string vs byte is verified byte-for-byte by crossDecode
+            assertEquals(org.cloudburstmc.protocol.bedrock.data.camera.CameraEase.SPRING, cbProgress.getEase());
+            assertEquals(org.cloudburstmc.protocol.bedrock.data.camera.CameraEase.EASE_IN_QUAD, cbRotation.getEase());
+            assertEquals("main_menu", cbSpline.getSplineIdentifier());
+            assertTrue(cbSpline.isLoadFromJson());
+        }
     }
 
     @ParameterizedTest(name = "CameraInstructionPacket v{0} (fade)")

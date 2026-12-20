@@ -37,6 +37,7 @@ import cn.nukkit.form.window.FormWindowDialog;
 import cn.nukkit.inventory.*;
 import cn.nukkit.inventory.request.ItemStackRequestHandler;
 import cn.nukkit.inventory.transaction.*;
+import cn.nukkit.inventory.transaction.action.BeaconItemAction;
 import cn.nukkit.inventory.transaction.action.DropItemAction;
 import cn.nukkit.inventory.transaction.action.InventoryAction;
 import cn.nukkit.inventory.transaction.action.SlotChangeAction;
@@ -55,6 +56,9 @@ import cn.nukkit.lang.TranslationContainer;
 import cn.nukkit.level.*;
 import cn.nukkit.level.format.FullChunk;
 import cn.nukkit.level.format.generic.BaseFullChunk;
+import cn.nukkit.level.generator.End;
+import cn.nukkit.level.generator.Flat;
+import cn.nukkit.level.generator.populator.type.PopulatorJigsawStructure;
 import cn.nukkit.level.particle.ItemBreakParticle;
 import cn.nukkit.level.particle.PunchBlockParticle;
 import cn.nukkit.level.sound.ExperienceOrbSound;
@@ -64,9 +68,14 @@ import cn.nukkit.math.*;
 import cn.nukkit.metadata.MetadataValue;
 import cn.nukkit.nbt.NBTIO;
 import cn.nukkit.nbt.tag.*;
+import cn.nukkit.network.NetherNetInterface;
 import cn.nukkit.network.SourceInterface;
+import cn.nukkit.network.encryption.LoginChainVerifier;
 import cn.nukkit.network.encryption.PrepareEncryptionTask;
 import cn.nukkit.network.process.DataPacketManager;
+import cn.nukkit.network.process.UsingItemReceive;
+import cn.nukkit.network.process.processor.common.ClientCacheBlobStatusProcessor;
+import cn.nukkit.network.process.processor.common.SubChunkRequestProcessor;
 import cn.nukkit.network.protocol.*;
 import cn.nukkit.network.protocol.netease.NeteaseJsonPacket;
 import cn.nukkit.network.protocol.netease.PyRpcPacket;
@@ -82,6 +91,7 @@ import cn.nukkit.network.protocol.v113.ProtocolInfo_v113;
 import cn.nukkit.network.protocol.v20.RotateHeadPacket;
 import cn.nukkit.network.protocol.v20.UnloadChunkPacket;
 import cn.nukkit.network.protocol.v70.*;
+import cn.nukkit.network.session.NetherNetPlayerSession;
 import cn.nukkit.network.session.NetworkPlayerSession;
 import cn.nukkit.network.session.NetworkPlayerSession.ImmediatePacketMode;
 import cn.nukkit.network.session.login.SessionLoginPhase;
@@ -115,6 +125,7 @@ import lombok.Getter;
 import lombok.Setter;
 import lombok.extern.log4j.Log4j2;
 import org.apache.commons.math3.util.FastMath;
+import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -130,10 +141,8 @@ import java.nio.ByteOrder;
 import java.util.*;
 import java.util.List;
 import java.util.Map.Entry;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ThreadLocalRandom;
-import java.util.concurrent.TimeUnit;
+import java.util.Queue;
+import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -155,6 +164,12 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     public static final int ADVENTURE = 2;
     public static final int SPECTATOR = 3;
     public static final int VIEW = SPECTATOR;
+
+    private static final double CREATIVE_BREAK_POSITION_EPSILON = 1.0E-4;
+    // Bedrock resting contact can sit 0.005 blocks below the collision top. This
+    // controls packets only; the authoritative position still stays on the floor.
+    private static final double CREATIVE_BREAK_CORRECTION_TOLERANCE = 0.01;
+    private static final int CREATIVE_BREAK_CORRECTION_TICKS = 5;
 
     public static final int CRAFTING_SMALL = 0;
     public static final int CRAFTING_BIG = 1;
@@ -191,6 +206,12 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
     public static final float DEFAULT_SPEED = 0.1f;
     public static final float MAXIMUM_SPEED = 0.5f;
+    private static final double MOVEMENT_COLLISION_TOLERANCE = 0.1;
+    private static final double LOW_PROFILE_HEIGHT = 0.6;
+    private static final double STANDING_HEIGHT = 1.8;
+    private static final double MOVEMENT_DESYNC_LIMIT_SQUARED = 9;
+    private static final double MOVEMENT_DESYNC_STUCK_SQUARED = 0.25;
+    private static final int MOVEMENT_DESYNC_TICKS = 20;
     public static final float DEFAULT_FLY_SPEED = 0.05f;
     public static final float DEFAULT_VERTICAL_FLY_SPEED = 1.0f;
 
@@ -238,6 +259,13 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     protected int closingWindowId = Integer.MIN_VALUE;
 
     public Vector3 speed = null;
+    /**
+     * Server tick at which {@link #speed} last took a real movement, and how many ticks that
+     * movement spanned. {@code speed} is only refreshed when a new position arrives, so without the
+     * tick a player who stopped would keep the speed of his last step.
+     */
+    private int speedSampleTick = -1;
+    private int speedSampleTicks = 1;
 
     public final HashSet<String> achievements = new HashSet<>();
 
@@ -257,6 +285,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     protected long randomClientId;
 
     protected Location forceMovement = null;
+
+    private Level deniedCreativeBreakLevel;
+    private BlockVector3 deniedCreativeBreakBlock;
+    private int deniedCreativeBreakExpiresAtTick;
 
     protected Location teleportPosition = null;
 
@@ -301,16 +333,82 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
     private final int loaderId;
 
-    public final Map<Long, Boolean> usedChunks = new Long2ObjectOpenHashMap<>();
+    public final Map<Long, Boolean> usedChunks = new ConcurrentHashMap<>();
 
     private int chunksSent = 0;
+    // 异步回调会读取这两代次，写入方恒为主线程 / async callbacks read both epochs; the main thread is the only writer
+    private volatile long chunkDeliveryEpoch;
+    private volatile long chunkOrderEpoch;
+    private PlayerChunkTransfer chunkTransfer;
+    @OnlyNetEase
+    private Int2ObjectOpenHashMap<PlayerChunkTransfer> dimensionTransfers;
+    @OnlyNetEase
+    private boolean awaitingWorldLanding;
+    @OnlyNetEase
+    private MovePlayerPacket pendingWorldPosition;
+    @OnlyNetEase
+    private boolean sendingViewChunks;
+    @OnlyNetEase
+    private int lastOuterChunkTick;
+    @OnlyNetEase
+    private Integer joinRecipeDeadline;
+    @OnlyNetEase
+    private int resumeWorldViewTick;
+    @OnlyNetEase
+    private Integer dimensionLoadingScreenId;
+    private boolean chunkPublisherUpdatePending;
+    private ChunkSubmissionGuard chunkSubmissionGuard;
+    private PublisherSubmissionGuard publisherSubmissionGuard;
+
+    private record ChunkSubmissionGuard(DataPacket packet, Level sourceLevel, long sourceEpoch,
+                                        long index, boolean tracked) { }
+
+    private record PublisherSubmissionGuard(DataPacket packet, Level sourceLevel, long sourceEpoch,
+                                             long orderEpoch, int radius, double x, double y, double z) { }
+
+    private record ChunkRetry(Level sourceLevel, long deliveryEpoch, long orderEpoch, long index) { }
+
     private boolean hasSpawnChunks;
+    /** 主线程独占，保持视野与距离顺序 / Main-thread owned; preserves FOV and distance order. */
     protected final LongLinkedOpenHashSet loadQueue = new LongLinkedOpenHashSet();
+    /** 重试队列上限：超限丢弃，由重排窗口按 usedChunks 重建候选 / Retry queue cap: over-cap entries drop and the reorder window rebuilds candidates from usedChunks. */
+    static final int MAX_PENDING_CHUNK_RETRIES = 256;
+    private final Queue<ChunkRetry> pendingChunkRetries = newPendingRetryQueue();
+
+    @SuppressWarnings("unchecked")
+    static <T> Queue<T> newPendingRetryQueue() {
+        return (Queue<T>) new ArrayBlockingQueue<>(MAX_PENDING_CHUNK_RETRIES);
+    }
+
     protected int nextChunkOrderRun = 1;
+    // 客户端缓存协商与事务状态 / Client cache negotiation & transaction state
+    private boolean clientCacheSupported = false;
+    // 供 ClientCacheBlobStatusProcessor 读取（经 PlayerHandle 桥接）/ read by
+    // ClientCacheBlobStatusProcessor (bridged via PlayerHandle)
+    PlayerBlobCacheState blobCacheState;
+    // 子区块延期队列与流量记账，由 SubChunkRequestProcessor 驱动（经 PlayerHandle 桥接）
+    // / Deferred sub-chunk queue and flow accounting, driven by SubChunkRequestProcessor
+    // (bridged via PlayerHandle)
+    final PlayerSubChunkRequestState subChunkRequestState = new PlayerSubChunkRequestState();
     // 供 checkNetwork 检测跨区块/转向即时重排 / For checkNetwork cross-chunk/turn instant reorder
     private int lastOrderChunkX = Integer.MIN_VALUE;
     private int lastOrderChunkZ = Integer.MIN_VALUE;
     private double lastOrderYaw = Double.NaN;
+    private ChunkOrderState lastChunkOrderState;
+    private boolean chunkOrderDirty = true;
+    private LongArrayList inFovScratch;
+    private LongArrayList outFovScratch;
+
+    record ChunkOrderState(Level level, long deliveryEpoch, int centerX, int centerZ,
+                           int chunkRadius, int orderRadius, boolean spawned) { }
+
+    static boolean shouldSkipChunkOrdering(boolean queueEmpty, boolean orderDirty, boolean retriesEmpty,
+                                           boolean noPendingChunkSends, boolean publisherUpdatePending,
+                                           ChunkOrderState current, ChunkOrderState previous) {
+        return queueEmpty && !orderDirty && retriesEmpty && noPendingChunkSends && !publisherUpdatePending
+                && current.equals(previous);
+    }
+
     // 借鉴 PNX,默认 100° / Adapted from PNX, default 100°
     private static final double FOV_DEGREES = 100.0;
 
@@ -352,6 +450,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     protected Color locatorBarColor;
 
     protected boolean checkMovement = true;
+    private int movementBlockedSinceTick = -1;
 
     private PermissibleBase perm;
     /**
@@ -406,7 +505,15 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     private PlayerBlockActionData lastBlockAction;
 
     private static final int NO_SHIELD_DELAY = 10;
+    private static final int CHUNK_ORDER_INTERVAL = 20;
+    @OnlyNetEase
+    private static final int DIMENSION_LOADING_RADIUS = 5;
+    @OnlyNetEase
+    private static final int JOIN_RECIPE_TIMEOUT_TICKS = 80;
     private static final int TELEPORT_CHUNK_READY_OFFSET = 1;
+    // 出生/传送额外等待列方块数据的上限(tick)，超时即放行
+    // Upper bound (ticks) spawn/teleport waits for column block data before releasing
+    private static final int DATA_WAIT_TICKS = 40;
     private int noShieldTicks;
 
     public int pickedXPOrb = 0;
@@ -420,6 +527,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
     protected Cache<String, FormWindowDialog> dialogWindows = CacheBuilder.newBuilder().expireAfterAccess(5, TimeUnit.MINUTES).build();
 
+    private LoginChainVerifier.Verification pendingLoginVerification;
     protected AsyncTask preLoginEventTask = null;
     protected boolean shouldLogin = false;
     /**
@@ -438,6 +546,15 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     public long lastSkinChange = -1;
     private double lastRightClickTime = 0.0;
     private long lastClickAirTime = 0;
+    private long itemUseGeneration;
+    private int usingItemSlot = -1;
+    private CrossbowInput crossbowInput;
+    private SpearCharge spearCharge;
+    private SpearPress spearPress;
+    /**
+     * Server tick of the last accepted spear jab ({@link InventoryTransactionPacket#USE_ITEM_ACTION_USE_AS_ATTACK}).
+     */
+    private int lastSpearJabTick = Integer.MIN_VALUE;
     private BlockVector3 lastRightClickPos = null;
     private final IntOpenHashSet processedItemStackRequestIds = new IntOpenHashSet();
     private int processedItemStackRequestTick = Integer.MIN_VALUE;
@@ -448,7 +565,6 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     public boolean worldClockSynced;
     private boolean foodEnabled = true;
     private int failedTransactions;
-    protected int failedMobEquipmentPacket;
     private int timeSinceRest;
     private boolean inSoulSand;
     private boolean dimensionChangeInProgress;
@@ -484,6 +600,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
      * Default kick message for flying
      */
     private static final String MSG_FLYING_NOT_ENABLED = "Flying is not enabled on this server";
+    private static final String MSG_FLAT_HEIGHT = "This flat world requires Minecraft 1.18 or newer at this location.";
 
     private boolean lockCameraInput;
 
@@ -493,6 +610,14 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
      * 上一次被甜浆果丛伤害的tick
      */
     protected int lastSweetBerryBushDamageTick;
+
+    /**
+     * 当前风弹爆发或重锤猛击的冲击点高度（NaN 表示无）；落地时只结算该点以下的摔落。
+     * <p>
+     * Height of the active wind-charge burst or mace smash impulse (NaN when none);
+     * on landing only the drop below this height deals fall damage.
+     */
+    private double impulseImpactY = Double.NaN;
 
     private float speedToSend = DEFAULT_SPEED;
 
@@ -646,7 +771,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     }
 
     public boolean getAllowFlight() {
-        return this.adventureSettings.get(Type.ALLOW_FLIGHT);
+        return this.adventureSettings != null && this.adventureSettings.get(Type.ALLOW_FLIGHT);
     }
 
     /**
@@ -668,6 +793,90 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
         double speedRatio = (double) configuredFlySpeed / DEFAULT_FLY_SPEED;
         return vanillaLimitSquared * speedRatio * speedRatio;
+    }
+
+    void armDeniedCreativeBreakCorrection(BlockVector3 blockPos) {
+        if (!this.isCreative() || this.noClip || this.riding != null
+                || blockPos.distanceSquared(this) > 4
+                || blockPos.getY() + CREATIVE_BREAK_POSITION_EPSILON >= this.y) {
+            return;
+        }
+
+        Block block = this.level.getBlock(blockPos.asVector3(), false);
+        AxisAlignedBB feet = this.boundingBox.clone().shrink(0.05, 0, 0.05);
+        feet.setMinY(this.y - 0.05);
+        feet.setMaxY(this.y + CREATIVE_BREAK_POSITION_EPSILON);
+        if (!block.collidesWithBB(feet)) {
+            return;
+        }
+
+        this.deniedCreativeBreakLevel = this.level;
+        this.deniedCreativeBreakBlock = new BlockVector3(
+                blockPos.getX(), blockPos.getY(), blockPos.getZ());
+        this.deniedCreativeBreakExpiresAtTick = this.server.getTick()
+                + CREATIVE_BREAK_CORRECTION_TICKS;
+    }
+
+    private Vector3 correctDeniedCreativeBreakMovement(Vector3 clientPos) {
+        if (this.deniedCreativeBreakBlock == null) {
+            return clientPos;
+        }
+        if (!this.isCreative() || this.noClip || this.riding != null
+                || this.level != this.deniedCreativeBreakLevel
+                || this.server.getTick() > this.deniedCreativeBreakExpiresAtTick) {
+            this.clearDeniedCreativeBreakCorrection();
+            return clientPos;
+        }
+        if (clientPos.y >= this.y) {
+            return clientPos;
+        }
+
+        Block block = this.level.getBlock(this.deniedCreativeBreakBlock.asVector3(), false);
+        AxisAlignedBB targetFeet = this.boundingBox
+                .getOffsetBoundingBox(clientPos.x - this.x, 0, clientPos.z - this.z)
+                .shrink(0.05, 0, 0.05);
+        targetFeet.setMinY(clientPos.y);
+        targetFeet.setMaxY(this.y + CREATIVE_BREAK_POSITION_EPSILON);
+        if (!block.collidesWithBB(targetFeet)) {
+            this.clearDeniedCreativeBreakCorrection();
+            return clientPos;
+        }
+
+        // Locate the highest crossed surface using the block's actual collision
+        // predicate. getBoundingBox() alone omits the upper half of stairs.
+        // Testing the interval above each midpoint makes the search monotonic,
+        // including blocks whose collision consists of disconnected pieces.
+        double lowerY = clientPos.y;
+        double upperY = this.y + CREATIVE_BREAK_POSITION_EPSILON;
+        for (int probe = 0; probe < 40 && upperY - lowerY > 1.0E-7; probe++) {
+            double middleY = (lowerY + upperY) * 0.5;
+            targetFeet.setMinY(middleY);
+            if (block.collidesWithBB(targetFeet)) {
+                lowerY = middleY;
+            } else {
+                upperY = middleY;
+            }
+        }
+        // A replacement block may enclose the current feet. Preserve the existing
+        // denial guard without pushing the player above their accepted height.
+        double floorY = Math.min(this.y, upperY);
+        double crossedAt = (this.y - floorY) / (this.y - clientPos.y);
+        targetFeet.offset(-(clientPos.x - this.x) * (1 - crossedAt), 0,
+                -(clientPos.z - this.z) * (1 - crossedAt));
+        targetFeet.setMinY(floorY - CREATIVE_BREAK_POSITION_EPSILON);
+        targetFeet.setMaxY(floorY + CREATIVE_BREAK_POSITION_EPSILON);
+        if (!block.collidesWithBB(targetFeet)) {
+            // Diagonal motion may enter this column after passing below its top.
+            this.clearDeniedCreativeBreakCorrection();
+            return clientPos;
+        }
+
+        return new Vector3(clientPos.x, floorY, clientPos.z);
+    }
+
+    private void clearDeniedCreativeBreakCorrection() {
+        this.deniedCreativeBreakLevel = null;
+        this.deniedCreativeBreakBlock = null;
     }
 
     public void setAllowModifyWorld(boolean value) {
@@ -776,6 +985,35 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             this.startAirTicks = 5;
         }
         this.inAirTicks = 0;
+    }
+
+    /**
+     * 记录最新冲击点，冲击点以上部分的摔落不造成伤害。
+     * <p>
+     * Records the latest impulse impact; the drop above its height deals no fall damage.
+     */
+    public void setIgnoreFallDamageFromCurrentImpulse(double impactY) {
+        this.impulseImpactY = impactY;
+    }
+
+    /**
+     * 合并重锤猛击冲击点，保留较低高度以延续当前冲击的摔落结算。
+     * <p>
+     * Merges a mace smash impact, keeping the lower height for the active impulse.
+     */
+    public void setIgnoreFallDamageFromCurrentMaceSmash(double impactY) {
+        this.impulseImpactY = Double.isNaN(this.impulseImpactY) ? impactY : Math.min(this.impulseImpactY, impactY);
+    }
+
+    @Override
+    protected void updateFallState(boolean onGround) {
+        if (onGround && !Double.isNaN(this.impulseImpactY) && this.highestPosition > this.y) {
+            // 先把最高点收窄到冲击点，父类按收窄后的高度结算并重置
+            // Clamp the apex to the impulse height first; the superclass settles and resets from there
+            this.highestPosition = this.y + Math.max(0, Math.min(this.highestPosition - this.y, this.impulseImpactY - this.y));
+            this.impulseImpactY = Double.NaN;
+        }
+        super.updateFallState(onGround);
     }
 
     @Override
@@ -887,14 +1125,11 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
      * @return commands enabled
      */
     public boolean isEnableClientCommand() {
-        return this.enableClientCommand && this.protocol >= ProtocolInfo.v1_2_0;
+        return this.enableClientCommand;
     }
 
     public void setEnableClientCommand(boolean enable) {
         this.enableClientCommand = enable;
-        if (this.protocol < ProtocolInfo.v1_2_0) {
-            return;
-        }
         SetCommandsEnabledPacket pk = new SetCommandsEnabledPacket();
         pk.enabled = enable;
         this.dataPacket(pk);
@@ -902,10 +1137,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     }
 
     public void sendCommandData() {
-        if (this.protocol < ProtocolInfo.v1_2_0) {
-            return;
-        }
-        Map<String, CommandDataVersions> data = new HashMap<>();
+        Map<String, CommandDataVersions> data = new LinkedHashMap<>();
 
         for (Command command : this.server.getCommandMap().getCommands().values()) {
             //1.20.0+客户端自带help命令
@@ -999,10 +1231,20 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
     @Override
     public void setSkin(Skin skin) {
-        if (skin.isFullyTransparent()) {
-            skin = Skin.NO_PERSONA_SKIN;
-        }
         Skin previousSkin = this.getSkin();
+        // 公共默认皮肤不能承载单账号归属；其余皮肤未声明归属时继承当前账号，覆盖异步预登录路径
+        // The shared default cannot carry a per-account owner; other skins inherit it when omitted,
+        // covering async pre-login paths
+        if (previousSkin != null && !previousSkin.getUdid().isEmpty() && skin.getUdid().isEmpty()) {
+            if (skin == Skin.NO_PERSONA_SKIN) {
+                skin = previousSkin.getDefaultSkin();
+            } else {
+                skin.setUdid(previousSkin.getUdid());
+            }
+        }
+        if (skin.isFullyTransparent()) {
+            skin = skin.getDefaultSkin();
+        }
         super.setSkin(skin);
         if (!this.spawned) {
             return;
@@ -1010,7 +1252,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
         Player[] playerListViewers = this.server.playerList.values().stream()
                 .filter(viewer -> viewer.sentSkins.contains(this.getUniqueId()))
-                .filter(viewer -> viewer.getGameVersion() != GameVersion.V1_21_124_NETEASE)
+                .filter(viewer -> !PlayerEntitySkinSender.requiresRetainedEntry(viewer))
                 .toArray(Player[]::new);
         if (playerListViewers.length > 0) {
             this.server.updatePlayerListData(
@@ -1019,7 +1261,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         }
 
         for (Player viewer : this.server.playerList.values()) {
-            if (viewer.getGameVersion() != GameVersion.V1_21_124_NETEASE
+            if (!PlayerEntitySkinSender.requiresRetainedEntry(viewer)
                     || !viewer.sentSkins.contains(this.getUniqueId())) {
                 continue;
             }
@@ -1098,6 +1340,27 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         return this.sleeping != null;
     }
 
+    // EaseCation uses a compact sleeping body; ordinary posture and wire offsets stay native.
+    @Override
+    public float getWidth() {
+        return this.isSleeping() ? 0.2f : super.getWidth();
+    }
+
+    @Override
+    public float getLength() {
+        return this.isSleeping() ? 0.2f : super.getLength();
+    }
+
+    @Override
+    public float getHeight() {
+        return this.isSleeping() ? 0.2f : super.getHeight();
+    }
+
+    @Override
+    public float getEyeHeight() {
+        return this.isSleeping() ? 0.18f : super.getEyeHeight();
+    }
+
     public int getInAirTicks() {
         return this.inAirTicks;
     }
@@ -1108,11 +1371,21 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
      * @return whether the player is currently using an item
      */
     public boolean isUsingItem() {
-        return this.getDataFlag(ProtocolInfo.CURRENT_PROTOCOL, DATA_FLAGS, DATA_FLAG_ACTION) && this.startAction > -1;
+        return this.startAction >= 0 && this.getDataFlag(ProtocolInfo.CURRENT_PROTOCOL, DATA_FLAGS, DATA_FLAG_ACTION)
+                && (this.usingItemSlot < 0 || (this.inventory != null && this.inventory.getHeldItemIndex() == this.usingItemSlot));
     }
 
     public void setUsingItem(boolean value) {
+        this.itemUseGeneration++;
+        if (!value && this.crossbowInput != null) {
+            this.crossbowInput.reset();
+        }
+        this.spearPress = null;
+        this.spearCharge = value && this.inventory != null
+                && this.inventory.getItemInHandFast() instanceof ItemSpear spear && spear.isSupportedOn(this.gameVersion)
+                ? new SpearCharge(this.inventory.getHeldItemRevision(), this.level, this.gamemode) : null;
         this.startAction = value ? this.server.getTick() : -1;
+        this.usingItemSlot = value && this.inventory != null ? this.inventory.getHeldItemIndex() : -1;
         this.setDataFlag(DATA_FLAGS, DATA_FLAG_ACTION, value);
 
     }
@@ -1134,21 +1407,85 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
     public void unloadChunk(int x, int z, Level level) {
         level = level == null ? this.level : level;
+        Level sourceLevel = this.level;
+        long sourceEpoch = this.chunkDeliveryEpoch;
+        long sourceOrderEpoch = this.chunkOrderEpoch;
         long index = Level.chunkHash(x, z);
         if (this.usedChunks.containsKey(index)) {
-            for (Entity entity : level.getChunkEntities(x, z).values()) {
+            // Only live entities have viewers; abandoning a chunk must not reload it from storage.
+            for (Entity entity : level.getChunkEntities(x, z, false).values()) {
                 if (entity != this) {
                     entity.despawnFrom(this);
+                    if (this.level != sourceLevel || this.chunkDeliveryEpoch != sourceEpoch
+                            || this.chunkOrderEpoch != sourceOrderEpoch) return;
                 }
             }
 
-            this.usedChunks.remove(index);
+            if (this.spawned && this.subChunkRequestState != null && PlayerChunkTransfer.clearsOverlappingColumns(this.gameVersion)) {
+                this.getOrCreateChunkTransfer().rememberUnloadedColumn(index);
+            }
+            if (this.usedChunks.remove(index) != null) {
+                this.chunkOrderDirty = true;
+            }
         }
+        if (this.subChunkRequestState != null) this.subChunkRequestState.forgetColumn(index);
         level.unregisterChunkLoader(this, x, z);
-        this.loadQueue.remove(index);
+        if (this.loadQueue.remove(index)) {
+            this.chunkOrderDirty = true;
+        }
+    }
+
+    private PlayerChunkTransfer getOrCreateChunkTransfer() {
+        if (this.chunkTransfer == null) {
+            this.chunkTransfer = new PlayerChunkTransfer(this, this.subChunkRequestState, this.loadQueue);
+        }
+        return this.chunkTransfer;
     }
 
     private void unloadChunks(boolean online) {
+        ++this.chunkDeliveryEpoch;
+        this.chunkPublisherUpdatePending = false;
+        this.pendingChunkRetries.clear();
+        this.pendingWorldPosition = null;
+        if (online && this.spawned && this.protocol >= ProtocolInfo.v1_19_10) {
+            this.getOrCreateChunkTransfer().rememberColumns();
+            if (PlayerChunkTransfer.needsNetEaseViewSync(this.gameVersion)) {
+                // 网易端会恢复该维度上次的地形，离开前发送的清空包无效。回到该维度时再清理。
+                // NetEase restores terrain per dimension and ignores clears on exit. Clear it on return.
+                if (this.dimensionTransfers == null) this.dimensionTransfers = new Int2ObjectOpenHashMap<>(3);
+                this.dimensionTransfers.put(this.level.getDimension(), this.chunkTransfer);
+                this.lastTeleportTick = -1;
+                this.sendingViewChunks = true;
+                this.awaitingWorldLanding |= this.usedChunks.containsValue(Boolean.TRUE);
+                // 服务器队列清空后，旧图外圈仍可能堵在网络中。连切时优先发送落脚区。
+                // Outer columns can remain in flight after the queue drains. Prioritize landings on rapid switches.
+                int tick = this.server.getTick();
+                boolean recent = this.lastOuterChunkTick != 0 && tick - this.lastOuterChunkTick <= CHUNK_ORDER_INTERVAL;
+                boolean expanding = this.lastChunkOrderState != null && this.chunkRadius > this.lastChunkOrderState.chunkRadius
+                        && this.chunkRoundTripTicks() > 1;
+                if (this.awaitingWorldLanding && (recent || expanding || this.resumeWorldViewTick != 0
+                        || !this.loadQueue.isEmpty() || this.usedChunks.containsValue(Boolean.FALSE))) {
+                    // 连切期间留出一次网络往返，避免上一张图刚恢复的外圈排到下一次传送前面。
+                    // Give the last transfer one round trip before resuming its outer columns on a slow connection.
+                    this.resumeWorldViewTick = tick + CHUNK_ORDER_INTERVAL + this.chunkRoundTripTicks();
+                }
+            }
+        } else {
+            this.chunkTransfer = null;
+            this.dimensionTransfers = null;
+            this.sendingViewChunks = false;
+            this.awaitingWorldLanding = false;
+            this.resumeWorldViewTick = 0;
+            this.dimensionLoadingScreenId = null;
+        }
+        // 已声明的缓存哈希属于连接，换图后仍可能收到缺失请求。旧图的坐标请求必须失效。
+        // A connection may report missing hashes after a switch. Retire requests tied to the old world.
+        if (online && this.blobCacheState != null && this.subChunkRequestState != null
+                && (!this.gameVersion.isNetEase() || PlayerChunkTransfer.clearsOverlappingColumns(this.gameVersion))) {
+            this.subChunkRequestState.clearChunkRequests();
+        } else {
+            this.clearBlobCacheState();
+        }
         for (long index : this.usedChunks.keySet()) {
             int chunkX = Level.getHashX(index);
             int chunkZ = Level.getHashZ(index);
@@ -1161,13 +1498,16 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 this.dataPacket(pk);
             }
 
-            for (Entity entity : level.getChunkEntities(chunkX, chunkZ).values()) {
-                if (entity != this) {
-                    if (online) {
-                        entity.despawnFrom(this);
-                    } else {
-                        entity.hasSpawned.remove(loaderId);
-                    }
+            Map<Long, Entity> chunkEntities = level.getChunkEntities(chunkX, chunkZ, false);
+            Iterator<Entity> entities = BaseFullChunk.nativeEntityScanIterator(chunkEntities);
+            if (entities == null) entities = chunkEntities.values().iterator();
+            while (entities.hasNext()) {
+                Entity entity = entities.next();
+                if (entity == this) continue;
+                if (online) {
+                    entity.despawnFrom(this);
+                } else {
+                    entity.hasSpawned.remove(loaderId);
                 }
             }
         }
@@ -1184,6 +1524,45 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         } else {
             return this.server.getDefaultLevel().getSafeSpawn();
         }
+    }
+
+    private boolean canEnterFlatPosition(Position target) {
+        Level world = target.level != null ? target.level : this.level;
+        if (this.protocol >= ProtocolInfo.v1_18_0 || world == null || !(world.getGenerator() instanceof Flat flat)) {
+            return true;
+        }
+        // 旧客户端收不到负高度区块，但已生成区块可能有玩家搭建的平台。
+        // Older clients cannot see negative sections, but players may have built a platform above them.
+        if (target.y < 1) {
+            return false;
+        }
+        if (flat.supportsLegacyHeight(target.getFloorY())) {
+            return true;
+        }
+        FullChunk chunk = world.getChunk(target.getChunkX(), target.getChunkZ(), false);
+        if (chunk == null || !chunk.isGenerated()) {
+            return false;
+        }
+        for (int y = Math.min(target.getFloorY() - 1, 255); y >= 0; y--) {
+            int[] state = chunk.getBlockState(target.getFloorX() & 15, y, target.getFloorZ() & 15);
+            if (world.isFullBlock(Block.get(state[0], state[1]))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Nullable
+    private Position compatibleSpawn(Position target) {
+        if (canEnterFlatPosition(target)) {
+            return target;
+        }
+        Position fallback = (target.level != null ? target.level : this.level).getSafeSpawn();
+        if (canEnterFlatPosition(fallback)) {
+            return fallback;
+        }
+        this.close(this.getLeaveMessage(), MSG_FLAT_HEIGHT);
+        return null;
     }
 
     public void checkSpawnBlockPosition() {
@@ -1214,11 +1593,39 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             return;
         }
 
-        this.usedChunks.put(Level.chunkHash(x, z), Boolean.TRUE);
-
-        this.dataPacket(packet);
-
+        long index = Level.chunkHash(x, z);
+        LevelChunkPacket shell = packet instanceof LevelChunkPacket column && column.requestSubChunks ? column : null;
+        if (shell == null && this.needsPullChunkReplacement(index)) {
+            shell = this.chunkTransfer.rebuildShell(index);
+            if (shell == null) {
+                this.requestChunkRetry(index);
+                return;
+            }
+            packet = shell;
+        }
+        Level sourceLevel = this.level;
+        long sourceEpoch = this.chunkDeliveryEpoch;
+        long sourceOrderEpoch = this.chunkOrderEpoch;
+        boolean tracked = this.usedChunks.containsKey(index);
+        boolean submitted = false;
+        ChunkSubmissionGuard previousGuard = this.chunkSubmissionGuard;
+        this.chunkSubmissionGuard = new ChunkSubmissionGuard(packet, sourceLevel, sourceEpoch, index, tracked);
+        try {
+            submitted = this.dataPacket(packet);
+        } finally {
+            this.chunkSubmissionGuard = previousGuard;
+            if (!submitted && tracked) {
+                // 插件取消(DataPacketSendEvent)同样走重试，每个重排窗口内每 tick 一次 / A plugin cancel (DataPacketSendEvent) retries too, once per tick until the next reorder
+                this.dispatchChunkRetry(new ChunkRetry(sourceLevel, sourceEpoch, sourceOrderEpoch, index));
+            }
+        }
+        if (!submitted || !isChunkSubmissionContextCurrent(sourceLevel, sourceEpoch, index, tracked)) {
+            return;
+        }
+        this.usedChunks.put(index, Boolean.TRUE);
         this.chunksSent++;
+
+        this.trackColumnSent(index, shell);
 
         if (this.spawned) {
             for (Entity entity : this.level.getChunkEntities(x, z).values()) {
@@ -1228,7 +1635,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             }
         }
 
-        if (this.protocol >= ProtocolInfo.v1_19_10) {
+        // 只有按需拉取的列才随子区块发送方块实体，同一玩家也可能收到完整列。
+        // Only requested sections carry their own block entities. The same player can also receive full columns.
+        if (this.protocol >= ProtocolInfo.v1_19_10 && shell == null) {
             for (BlockEntity blockEntity : this.level.getChunkBlockEntities(x, z).values()) {
                 if (!(blockEntity instanceof BlockEntityItemFrame) && !(blockEntity instanceof BlockEntityCampfire))
                     continue;
@@ -1236,13 +1645,59 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             }
         }
 
+        // 加载期间再次传送，客户端可能丢弃新落点外围的空列。整圈发完仍未确认时再补齐。
+        // A second teleport can discard outer padding. Retry after the view drains if loading is still unconfirmed.
+        if (this.dimensionLoadingScreenId != null && this.chunkRadius < DIMENSION_LOADING_RADIUS
+                && (this.dimensionFix560 || index == Level.chunkHash(this.getChunkX(), this.getChunkZ())
+                || this.loadQueue.isEmpty() && !this.usedChunks.containsValue(Boolean.FALSE))) {
+            this.getOrCreateChunkTransfer().completeDimensionView();
+            if (!this.isChunkSubmissionContextCurrent(sourceLevel, sourceEpoch, index, tracked)) return;
+        }
+
         if (this.dimensionFix560) {
             this.dimensionFix560 = false;
-
             PlayerActionPacket playerActionPacket = new PlayerActionPacket();
             playerActionPacket.action = PlayerActionPacket.ACTION_DIMENSION_CHANGE_SUCCESS;
             playerActionPacket.entityId = this.getId();
             this.dataPacket(playerActionPacket);
+        }
+    }
+
+    private boolean isChunkSubmissionContextCurrent(Level sourceLevel, long sourceEpoch,
+                                                     long index, boolean tracked) {
+        return this.connected && this.level == sourceLevel && this.chunkDeliveryEpoch == sourceEpoch
+                && (!tracked || this.usedChunks.containsKey(index));
+    }
+
+    /** 异步线程仅投递，主线程直接应用 / Async callers only enqueue; the main thread applies directly. */
+    void requestChunkRetry(long index) {
+        this.dispatchChunkRetry(new ChunkRetry(this.level, this.chunkDeliveryEpoch, this.chunkOrderEpoch, index));
+    }
+
+    private void dispatchChunkRetry(ChunkRetry retry) {
+        if (this.server.isPrimaryThread()) {
+            this.applyChunkRetry(retry);
+            return;
+        }
+        this.pendingChunkRetries.offer(retry);
+    }
+
+    private boolean isChunkOrderCurrent(Level source, long deliveryEpoch, long orderEpoch) {
+        return this.connected && this.level == source && this.chunkDeliveryEpoch == deliveryEpoch
+                && this.chunkOrderEpoch == orderEpoch;
+    }
+
+    private void applyChunkRetry(ChunkRetry retry) {
+        if (this.isChunkOrderCurrent(retry.sourceLevel(), retry.deliveryEpoch(), retry.orderEpoch())
+                && this.usedChunks.get(retry.index()) == Boolean.FALSE) {
+            this.loadQueue.add(retry.index());
+        }
+    }
+
+    void drainChunkRetries() {
+        ChunkRetry retry;
+        while ((retry = this.pendingChunkRetries.poll()) != null) {
+            this.applyChunkRetry(retry);
         }
     }
 
@@ -1271,88 +1726,249 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         this.sendChunk(x, z, pk);
     }
 
+    /**
+     * 网易端过早恢复缓存会漏装未主动请求的层。已引用的哈希仍需响应。
+     * <p>
+     * NetEase can drop unsolicited sections sent by hash. Existing cache misses still need answers.
+     */
+    public boolean isClientBlobCacheActive() {
+        return !this.sendingViewChunks && this.clientCacheSupported
+                && this.server.getServerConfig().chunkSettings().clientCache()
+                && this.gameVersion.getProtocol() >= ProtocolInfo.v1_18_0;
+    }
+
+    /**
+     * 旧协议不能正确渲染随子区块发送的方块实体。
+     * <p>
+     * Older clients cannot render block entities sent with individual sections.
+     */
+    public boolean isSubChunkPullMode() {
+        return this.server.getServerConfig().chunkSettings().subChunkRequests()
+                && this.gameVersion.getProtocol() >= ProtocolInfo.v1_19_10;
+    }
+
+    /**
+     * 已安装的拉取列不能用整列覆盖，切图或重新进入视距时需要沿用发送方式。
+     * <p>
+     * Keep the previous mode on transfer or re-entry. Clients reject full replacements of pull shells.
+     */
+    @ApiStatus.Internal
+    public boolean needsFullChunkReplacement(long index) {
+        return this.chunkTransfer != null && this.chunkTransfer.needsFullColumn(index);
+    }
+
+    /**
+     * 落脚区不能等待拉取，远处或高延迟时额外的往返会拖延地形加载。
+     * <p>
+     * Avoid waiting for pulls at the landing, in distant columns or on high-latency links.
+     */
+    @ApiStatus.Internal
+    public boolean prefersFullColumn(long index) {
+        if (!PlayerChunkTransfer.clearsOverlappingColumns(this.gameVersion)) return false;
+        if (this.chunkRoundTripTicks() > 1 || this.isLandingColumn(index)) return true;
+        long dx = this.getChunkX() - Level.getHashX(index);
+        long dz = this.getChunkZ() - Level.getHashZ(index);
+        return dx * dx + dz * dz > PlayerChunkTransfer.REQUIRED_VIEW_RADIUS_SQUARED;
+    }
+
+    @ApiStatus.Internal
+    public boolean isLandingColumn(long index) {
+        return Math.abs(Level.getHashX(index) - this.getChunkX()) <= TELEPORT_CHUNK_READY_OFFSET
+                && Math.abs(Level.getHashZ(index) - this.getChunkZ()) <= TELEPORT_CHUNK_READY_OFFSET;
+    }
+
+    @ApiStatus.Internal
+    public boolean needsPullChunkReplacement(long index) {
+        return this.chunkTransfer != null && this.chunkTransfer.needsPullColumn(index);
+    }
+
+    @ApiStatus.Internal
+    public void onClientSubChunkRequest(int dimension, BlockVector3 center, List<BlockVector3> offsets) {
+        if (this.chunkTransfer == null || this.level == null || this.level.getDimension() != dimension
+                || !PlayerChunkTransfer.clearsOverlappingColumns(this.gameVersion)) return;
+        var data = this.level.getDimensionData();
+        int min = DimensionData.networkMinSectionY(data);
+        int end = min + (data.getHeight() >> 4);
+        for (BlockVector3 offset : offsets) {
+            int y = center.y + offset.y;
+            if (y < min || y >= end) continue;
+            this.chunkTransfer.retryEarlyFill(Level.chunkHash(center.x + offset.x, center.z + offset.z));
+        }
+    }
+
+    public void setClientCacheSupported(boolean supported) {
+        this.clientCacheSupported = supported;
+    }
+
+    private PlayerBlobCacheState getOrCreateBlobCacheState() {
+        if (this.blobCacheState == null) {
+            this.blobCacheState = new PlayerBlobCacheState(this.server.getClientCacheBlobStore(),
+                    Math.max(64, this.server.getServerConfig().chunkSettings().blobPendingCap()));
+        }
+        return this.blobCacheState;
+    }
+
+    /**
+     * 网易端会等旧图的缓存补发。新进入视距的列发完之前直接携带方块数据。
+     * <p>
+     * NetEase waits for old cache misses. Send newly visible columns inline until the view is complete.
+     */
+    public boolean tryOpenBlobTransaction(long[] hashes) {
+        if (!this.isClientBlobCacheActive() || this.level == null) {
+            return false;
+        }
+        boolean accepted = this.getOrCreateBlobCacheState().tryOpenTransaction(hashes, this.server.getTick());
+        if (!accepted) {
+            log.debug("{}({}): client cache pending cap hit, chunk degrades to a full send", this.getName(), this.getId());
+        }
+        return accepted;
+    }
+
+    /**
+     * 记账单个 blob（子区块条目用）；pending 超限返回 false。
+     * <p>
+     * Tracks a single blob (sub-chunk entries); false over the pending cap.
+     */
+    public boolean tryTrackClientCacheBlob(long hash, byte[] payload) {
+        if (!this.isClientBlobCacheActive() || this.level == null) {
+            return false;
+        }
+        return this.getOrCreateBlobCacheState().trackBlob(hash, payload, this.server.getTick());
+    }
+
+    /**
+     * 连接不再需要等待缓存补发时，释放所有缓存引用。
+     * <p>
+     * Release cache references when the connection no longer needs pending responses.
+     */
+    private void clearBlobCacheState() {
+        if (this.blobCacheState != null) {
+            this.blobCacheState.clear();
+            this.blobCacheState = null;
+        }
+        if (this.subChunkRequestState != null) {
+            this.subChunkRequestState.clear();
+        }
+    }
+
+    /**
+     * blob 事务与 trackBlob 独立记账的超时（tick），取值依据见 checkNetwork 清扫处注释。
+     * <p>
+     * Blob transaction and standalone trackBlob timeout in ticks; see the sweep comment
+     * in checkNetwork for the rationale.
+     */
+    private static final int BLOB_TRANSACTION_TIMEOUT_TICKS = 1200;
+
+    @ApiStatus.Internal
+    public void requestChunkResend(int x, int z) {
+        long index = Level.chunkHash(x, z);
+        // 注册加载器早于首次请求，仍在排队的列必须走正常的发送流程。
+        // Registration precedes the first request. Leave queued columns to the normal send pass.
+        if (this.loadQueue.contains(index) || (this.chunkTransfer != null && this.chunkTransfer.awaitingClear(index))
+                || PopulatorJigsawStructure.isPending(this.level, x, z)) {
+            return;
+        }
+        this.usedChunks.put(index, Boolean.FALSE);
+        this.requestChunkIfAllowed(index, this.chunkDeliveryEpoch, this.chunkOrderEpoch);
+    }
+
+    /**
+     * 取消只跳过当前列。返回 false 表示事件使整个发送队列失效。
+     * <p>
+     * Cancellation skips one column. False means the event invalidated the entire send pass.
+     */
+    private boolean requestChunkIfAllowed(long index, long deliveryEpoch, long orderEpoch) {
+        Level source = this.level;
+        int x = Level.getHashX(index);
+        int z = Level.getHashZ(index);
+        PlayerChunkRequestEvent event = new PlayerChunkRequestEvent(this, x, z);
+        this.server.getPluginManager().callEvent(event);
+        if (!this.isChunkOrderCurrent(source, deliveryEpoch, orderEpoch)) {
+            return false;
+        }
+        if (!event.isCancelled() && this.usedChunks.get(index) == Boolean.FALSE) {
+            source.requestChunk(x, z, this);
+        }
+        return true;
+    }
+
+    private boolean hasChunkPopulationInputs(int x, int z) {
+        BaseFullChunk center = this.level.getChunkIfLoaded(x, z);
+        if (center == null) {
+            this.level.requestChunkLoadAsync(x, z);
+            return false;
+        }
+        if (center.isPopulated()) return true;
+
+        // 邻区尚未读取或队列已满时推迟填充，避免主线程同步读盘。
+        // Defer population on a cache miss or a full read queue to avoid synchronous disk reads.
+        boolean ready = true;
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                if ((dx | dz) == 0 || this.level.getChunkIfLoaded(x + dx, z + dz) != null) continue;
+                if (!this.level.requestChunkLoadAsync(x + dx, z + dz)) return false;
+                ready = false;
+            }
+        }
+        return ready;
+    }
+
+    private int chunkRoundTripTicks() {
+        long ping = this.networkSession == null ? 0 : this.networkSession.getPing();
+        return Math.max(0, Math.min(CHUNK_ORDER_INTERVAL, (int) Math.ceil(ping / 50.0)));
+    }
+
     protected void sendNextChunk() {
         if (!this.connected) {
             return;
         }
+        boolean waitingForSpawn = this.sendingViewChunks && this.hasSpawnChunks && !this.spawned;
+        if (waitingForSpawn && this.server.getTick() - this.lastOuterChunkTick < this.chunkRoundTripTicks()) return;
+        Level sourceLevel = this.level;
+        long sourceEpoch = this.chunkDeliveryEpoch;
+        long sourceOrderEpoch = this.chunkOrderEpoch;
 
-        if (!loadQueue.isEmpty()) {
-            int count = 0;
-            boolean asyncLoad = this.level.isAsyncChunkLoadEnabled();
-            LongIterator iter = loadQueue.longIterator();
-            while (iter.hasNext()) {
-                if (count >= server.chunksPerTick) {
-                    break;
-                }
+        int count = 0;
+        boolean asyncLoad = !loadQueue.isEmpty() && sourceLevel.isAsyncChunkLoadEnabled();
+        LongIterator iter = loadQueue.longIterator();
+        while (iter.hasNext() && count < server.chunksPerTick) {
+            // 首次出生未确认和连切期间，旧世界的整列突发会挡住下一张地图的落点。
+            // A burst before spawn confirmation or during rapid switches can block the next landing.
+            if (count > 0 && (this.resumeWorldViewTick != 0 || waitingForSpawn)) break;
+            long index = iter.nextLong();
+            if (this.chunkTransfer != null && this.chunkTransfer.awaitingClear(index)) continue;
+            int chunkX = Level.getHashX(index);
+            int chunkZ = Level.getHashZ(index);
+            ++count;
 
-                long index = iter.nextLong();
-                int chunkX = Level.getHashX(index);
-                int chunkZ = Level.getHashZ(index);
+            boolean ready;
+            try {
+                this.usedChunks.put(index, Boolean.FALSE);
+                sourceLevel.registerChunkLoader(this, chunkX, chunkZ, false);
+                if (asyncLoad && !this.hasChunkPopulationInputs(chunkX, chunkZ)) continue;
 
-                ++count;
-
-                try {
-                    this.usedChunks.put(index, false);
-                    this.level.registerChunkLoader(this, chunkX, chunkZ, false);
-
-                    // 异步区块加载:读取+解码在异步线程完成,区块由主线程 doTick 挂载后下一 tick 再发送,避免主线程同步读取磁盘
-                    // Async chunk loading: read+decode off-thread; the chunk is mounted in doTick and sent next tick, avoiding a sync disk read on the main thread
-                    if (asyncLoad) {
-                        BaseFullChunk loadedChunk = this.level.getChunkIfLoaded(chunkX, chunkZ);
-                        if (loadedChunk == null) {
-                            if (this.level.requestChunkLoadAsync(chunkX, chunkZ)) {
-                                continue;
-                            }
-                            // 受理失败(executor 关闭等)→ 落到下方原同步路径 / rejected → fall through to the sync path below
-                        } else if (!loadedChunk.isPopulated()) {
-                            boolean neighboursCached = true;
-                            boolean queueRejected = false;
-                            for (int dx = -1; dx <= 1; ++dx) {
-                                for (int dz = -1; dz <= 1; ++dz) {
-                                    if ((dx | dz) == 0) {
-                                        continue;
-                                    }
-                                    if (this.level.getChunkIfLoaded(chunkX + dx, chunkZ + dz) == null) {
-                                        // 受理失败(队列已满/executor 关)→ 放弃异步预载,落到下方同步 populateChunk 保证推进,避免队列持续满时该区块永久悬挂
-                                        // Rejected (queue full / executor down) → abandon async preload and fall through to sync populateChunk to guarantee progress, so a saturated queue can't leave this chunk hanging forever
-                                        if (!this.level.requestChunkLoadAsync(chunkX + dx, chunkZ + dz)) {
-                                            queueRejected = true;
-                                            break;
-                                        }
-                                        neighboursCached = false;
-                                    }
-                                }
-                                if (queueRejected) {
-                                    break;
-                                }
-                            }
-                            if (!queueRejected && !neighboursCached) {
-                                continue;
-                            }
-                        }
-                    }
-
-                    if (!this.level.populateChunk(chunkX, chunkZ)) {
-                        // 保中心向外顺序,避免外圈幽灵区块(等价 Allay enqueueFirst+break)
-                        // Preserve center-out order, avoiding ghost chunks (cf. Allay enqueueFirst+break)
-                        break;
-                    }
-
-                    iter.remove();
-                } catch (Exception ex) {
-                    server.getLogger().logException(ex);
-                    return;
-                }
-
-                PlayerChunkRequestEvent ev = new PlayerChunkRequestEvent(this, chunkX, chunkZ);
-                this.server.getPluginManager().callEvent(ev);
-                if (!ev.isCancelled()) {
-                    this.level.requestChunk(chunkX, chunkZ, this);
-                }
+                ready = sourceLevel.populateChunk(chunkX, chunkZ)
+                        && !PopulatorJigsawStructure.isPending(sourceLevel, chunkX, chunkZ);
+                // 同步加载触发的插件事件可能已重建队列。
+                // A synchronous chunk load can fire events that replace the queue.
+                if (!this.isChunkOrderCurrent(sourceLevel, sourceEpoch, sourceOrderEpoch)) return;
+                if (ready) iter.remove();
+            } catch (Exception ex) {
+                server.getLogger().logException(ex);
+                return;
+            }
+            if (!ready) {
+                if (this.spawned && this.teleportPosition == null) continue;
+                // 保中心向外顺序，避免外圈幽灵区块（等价 Allay enqueueFirst+break）。
+                // Preserve center-out order to avoid ghost chunks (cf. Allay enqueueFirst+break).
+                break;
+            }
+            if (!this.requestChunkIfAllowed(index, sourceEpoch, sourceOrderEpoch)) {
+                return;
             }
         }
 
-        if (!this.hasSpawnChunks && this.chunksSent >= server.spawnThreshold) {
+        if (!this.hasSpawnChunks && this.chunksSent >= server.spawnThreshold && this.isSpawnAreaDataReady()) {
             this.hasSpawnChunks = true;
 
             if (this.protocol <= ProtocolInfo.v1_5_0) {
@@ -1382,7 +1998,13 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         }
 
         if (this.protocol >= ProtocolInfo.v1_21_60) {
-            this.server.sendRecipeList(this);
+            // 弱网下有序配方包会挡住入服传送。先给新地图留出发送窗口。
+            // The ordered recipe batch can block a join teleport on slow links. Give terrain a head start.
+            if (this.sendingViewChunks && this.chunkRoundTripTicks() > 1) {
+                this.joinRecipeDeadline = this.server.getTick() + JOIN_RECIPE_TIMEOUT_TICKS;
+            } else {
+                this.server.sendRecipeList(this);
+            }
         }
 
         this.noDamageTicks = 60;
@@ -1405,6 +2027,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         this.checkSpawnBlockPosition();
         PlayerRespawnEvent respawnEvent = new PlayerRespawnEvent(this, this.level.getSafeSpawn(dead ? this.getSpawn() : this), true);
         this.server.getPluginManager().callEvent(respawnEvent);
+        Position respawnPosition = compatibleSpawn(respawnEvent.getRespawnPosition());
+        if (respawnPosition == null) {
+            return;
+        }
 
         if (dead) {
             if (this.server.isHardcore()) {
@@ -1412,13 +2038,13 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 return;
             }
 
-            this.teleport(respawnEvent.getRespawnPosition(), null);
+            this.teleport(respawnPosition, null);
 
             if (this.protocol < ProtocolInfo.v1_13_0) {
                 RespawnPacket respawnPacket = new RespawnPacket();
-                respawnPacket.x = (float) respawnEvent.getRespawnPosition().x;
-                respawnPacket.y = (float) respawnEvent.getRespawnPosition().y;
-                respawnPacket.z = (float) respawnEvent.getRespawnPosition().z;
+                respawnPacket.x = (float) respawnPosition.x;
+                respawnPacket.y = (float) respawnPosition.y;
+                respawnPacket.z = (float) respawnPosition.z;
                 this.dataPacket(respawnPacket);
             }
 
@@ -1426,7 +2052,6 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             this.foodData.setLevel(20, 20);
             this.sendData(this);
         } else {
-            Position respawnPosition = respawnEvent.getRespawnPosition();
             this.setPosition(respawnPosition);
             this.sendPosition(respawnPosition, yaw, pitch, MovePlayerPacket.MODE_RESET);
             this.forceMovement = this.teleportPosition = Location.fromObject(respawnPosition, respawnPosition.level, yaw, pitch, headYaw);
@@ -1444,6 +2069,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             this.getLevel().sendWeather(this);
         }
 
+        this.finishFirstSpawn();
+    }
+
+    private void finishFirstSpawn() {
         this.spawned = true;
 
         if(this.protocol < ProtocolInfo.v_0_16_0){
@@ -1502,10 +2131,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     String latest = "git-" + JsonParser.parseReader(content).getAsJsonObject().get("sha").getAsString().substring(0, 7);
                     content.close();
 
-                    if (Nukkit.getBranch().equals("master")) {
-                        if (!server.getNukkitVersion().equals(latest) && !server.getNukkitVersion().equals("git-null")) {
-                            this.sendMessage("§c[Nukkit-MOT][Update] §eThere is a new build of §cNukkit§3-§dMOT §eavailable! Current: " + server.getNukkitVersion() + " Latest: " + latest);
-                        }
+                    if (Nukkit.getBranch().equals("master") && !server.getNukkitVersion().equals(latest)
+                            && !server.getNukkitVersion().equals("git-null")) {
+                        this.sendMessage("§c[Nukkit-MOT][Update] §eThere is a new build of §cNukkit§3-§dMOT §eavailable! Current: " + server.getNukkitVersion() + " Latest: " + latest);
                     }
                 } catch (Exception ignore) {
                 }
@@ -1513,23 +2141,105 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         }
     }
 
+    // 弱网下，插件可能先扩大视距再切图。等一个往返，避免把旧图的外围列排在新落点之前。
+    // Plugins can expand the radius before teleporting. Give a slow link one round trip before filling the old world.
+    @OnlyNetEase
+    private boolean deferViewExpansion() {
+        ChunkOrderState old = this.lastChunkOrderState;
+        return old != null && this.spawned && old.spawned && old.chunkRadius < this.chunkRadius
+                && old.level == this.level && old.deliveryEpoch == this.chunkDeliveryEpoch
+                && old.centerX == this.getChunkX() && old.centerZ == this.getChunkZ()
+                && this.teleportPosition == null && !this.sendingViewChunks
+                && PlayerChunkTransfer.needsNetEaseViewSync(this.gameVersion)
+                && this.chunkRoundTripTicks() > 1;
+    }
+
     protected boolean orderChunks() {
-        if (!this.connected) {
-            return false;
+        if (!this.connected) return false;
+
+        Level sourceLevel = this.level;
+        long sourceEpoch = this.chunkDeliveryEpoch;
+        int centerX = this.getChunkX();
+        int centerZ = this.getChunkZ();
+        int radius = spawned ? this.chunkRadius : Math.max(this.chunkRadius, server.c_s_spawnThreshold);
+        int nextOrder = CHUNK_ORDER_INTERVAL;
+        if (this.resumeWorldViewTick != 0) {
+            int remaining = this.resumeWorldViewTick - this.server.getTick();
+            if (remaining > 0) {
+                // 圆形队列须包含落脚区的四角。对客户端发布的视距不变。
+                // Include all four landing corners in the circular queue without shrinking the published view.
+                radius = Math.min(radius, TELEPORT_CHUNK_READY_OFFSET + 1);
+                nextOrder = remaining - 1;
+            } else {
+                this.resumeWorldViewTick = 0;
+                // 插件可设极小视距，恢复整圈时半径可能不变。Small plugin views may have the same radius.
+                this.chunkOrderDirty = true;
+            }
+        } else if (this.deferViewExpansion()) {
+            radius = this.lastChunkOrderState.orderRadius;
+            nextOrder = this.chunkRoundTripTicks();
+        }
+        ChunkOrderState orderState = new ChunkOrderState(sourceLevel, sourceEpoch, centerX, centerZ,
+                this.chunkRadius, radius, this.spawned);
+        // Scan pending sends only when all constant-time checks would allow skipping.
+        if (shouldSkipChunkOrdering(this.loadQueue.isEmpty(), this.chunkOrderDirty,
+                this.pendingChunkRetries.isEmpty(), true, this.chunkPublisherUpdatePending,
+                orderState, this.lastChunkOrderState) && !this.usedChunks.containsValue(Boolean.FALSE)) {
+            this.nextChunkOrderRun = nextOrder;
+            return true;
         }
 
-        this.nextChunkOrderRun = 20;
-        this.lastOrderChunkX = (int) this.x >> 4;
-        this.lastOrderChunkZ = (int) this.z >> 4;
+        this.chunkOrderDirty = false;
+        this.lastChunkOrderState = orderState;
+        long sourceOrderEpoch = ++this.chunkOrderEpoch;
+        this.nextChunkOrderRun = nextOrder;
+        this.lastOrderChunkX = centerX;
+        this.lastOrderChunkZ = centerZ;
         this.lastOrderYaw = this.yaw;
 
+        Long2ObjectOpenHashMap<Boolean> lastChunk = this.queueViewChunks(centerX, centerZ, radius);
+        // 即使只走过一条区块边界，缓存补发也可能堵住下一张图的落脚列。
+        // Cache misses from even a single view shift can stall the next world's landing column.
+        if (!this.loadQueue.isEmpty() && PlayerChunkTransfer.needsNetEaseViewSync(this.gameVersion)) {
+            this.sendingViewChunks = true;
+        }
+        if (this.resumeWorldViewTick != 0) {
+            this.loadQueue.removeIf((long index) -> !this.isLandingColumn(index));
+        }
+        LongIterator keys = lastChunk.keySet().iterator();
+        while (keys.hasNext()) {
+            long index = keys.nextLong();
+            this.unloadChunk(Level.getHashX(index), Level.getHashZ(index));
+            if (!this.connected || this.level != sourceLevel || this.chunkDeliveryEpoch != sourceEpoch
+                    || this.chunkOrderEpoch != sourceOrderEpoch) return true;
+        }
+        if (this.chunkTransfer != null) {
+            this.chunkTransfer.clearOutsideView();
+            if (!this.connected || this.level != sourceLevel || this.chunkDeliveryEpoch != sourceEpoch
+                    || this.chunkOrderEpoch != sourceOrderEpoch) return true;
+        }
+
+        if (this.protocol >= ProtocolInfo.v1_8_0) {
+            if (this.chunkPublisherUpdatePending || !loadQueue.isEmpty() || !lastChunk.isEmpty()) {
+                NetworkChunkPublisherUpdatePacket packet = new NetworkChunkPublisherUpdatePacket();
+                packet.position = this.asBlockVector3();
+                packet.radius = this.chunkPublisherRadius();
+                this.sendChunkViewPacket(packet);
+            }
+        }
+
+        return true;
+    }
+
+    private Long2ObjectOpenHashMap<Boolean> queueViewChunks(int centerX, int centerZ, int radius) {
         loadQueue.clear();
         Long2ObjectOpenHashMap<Boolean> lastChunk = new Long2ObjectOpenHashMap<>(this.usedChunks);
 
-        int centerX = (int) this.x >> 4;
-        int centerZ = (int) this.z >> 4;
-
-        int radius = spawned ? this.chunkRadius : server.c_s_spawnThreshold;
+        // Before the first spawn the client already waits for every chunk inside the publisher
+        // radius (chunkRadius, never below 3). Capping the pre-spawn radius to sqrt(spawn-threshold)
+        // left the outer ring unsent, so the client hung in the air until its own timeout and only
+        // then sent SetLocalPlayerAsInitialized. PocketMine-MP and PowerNukkitX send the full view
+        // distance before spawn and use the threshold only to decide when PLAYER_SPAWN goes out.
         int radiusSqr = radius * radius;
 
         // FOV 朝向优先(借鉴 PNX):视野内先入队,组内近→远;LongLinkedOpenHashSet 保插入序
@@ -1537,8 +2247,13 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         double dirX = -Math.sin(Math.toRadians(this.yaw));
         double dirZ = Math.cos(Math.toRadians(this.yaw));
         double cosFov = Math.cos(Math.toRadians(FOV_DEGREES));
-        LongArrayList inFov = new LongArrayList();
-        LongArrayList outFov = new LongArrayList();
+        LongArrayList inFov = this.inFovScratch;
+        LongArrayList outFov = this.outFovScratch;
+        // A nested order pass must never overwrite the lists in use.
+        this.inFovScratch = null;
+        this.outFovScratch = null;
+        if (inFov == null) inFov = new LongArrayList();
+        if (outFov == null) outFov = new LongArrayList();
 
         long index;
         for (int x = 0; x <= radius; x++) {
@@ -1576,25 +2291,62 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             }
         }
 
-        for (long l : inFov) this.loadQueue.add(l);
-        for (long l : outFov) this.loadQueue.add(l);
+        for (int i = 0; i < inFov.size(); i++) this.loadQueue.add(inFov.getLong(i));
+        for (int i = 0; i < outFov.size(); i++) this.loadQueue.add(outFov.getLong(i));
+        inFov.clear();
+        outFov.clear();
+        if (inFov.elements().length <= 1024) this.inFovScratch = inFov;
+        if (outFov.elements().length <= 1024) this.outFovScratch = outFov;
+        return lastChunk;
+    }
 
-        LongIterator keys = lastChunk.keySet().iterator();
-        while (keys.hasNext()) {
-            index = keys.nextLong();
-            this.unloadChunk(Level.getHashX(index), Level.getHashZ(index));
+    private int chunkPublisherRadius() {
+        // 加载期间移动发布中心会让客户端淘汰它仍在等待的外围列。
+        // Moving the publisher while loading can evict outer columns the client still needs.
+        int radius = this.dimensionLoadingScreenId == null ? this.chunkRadius : Math.max(DIMENSION_LOADING_RADIUS, this.chunkRadius);
+        return radius << 4;
+    }
+
+    @OnlyNetEase
+    @ApiStatus.Internal
+    public void finishDimensionLoading(int screenId) {
+        if (this.dimensionLoadingScreenId == null || this.dimensionLoadingScreenId != screenId) return;
+        this.dimensionLoadingScreenId = null;
+        this.chunkTransfer.finishDimensionView();
+        if (this.chunkRadius < DIMENSION_LOADING_RADIUS) {
+            this.chunkPublisherUpdatePending = true;
+            this.nextChunkOrderRun = 0;
         }
+    }
 
-        if (this.protocol >= 313) {
-            if (!loadQueue.isEmpty()) {
-                NetworkChunkPublisherUpdatePacket packet = new NetworkChunkPublisherUpdatePacket();
-                packet.position = this.asBlockVector3();
-                packet.radius = this.chunkRadius << 4;
-                this.dataPacket(packet);
+    // 清理旧列不能计入新区块或传送就绪条件 / Clearing old terrain must not advance teleport readiness.
+    @ApiStatus.Internal
+    public final boolean sendChunkViewPacket(DataPacket packet) {
+        PublisherSubmissionGuard previousGuard = this.publisherSubmissionGuard;
+        PublisherSubmissionGuard guard = new PublisherSubmissionGuard(packet, this.level, this.chunkDeliveryEpoch,
+                this.chunkOrderEpoch, this.chunkRadius, this.x, this.y, this.z);
+        this.publisherSubmissionGuard = guard;
+        boolean publisher = packet instanceof NetworkChunkPublisherUpdatePacket;
+        if (publisher) this.chunkPublisherUpdatePending = true;
+        boolean submitted = false;
+        try {
+            submitted = this.dataPacket(packet);
+            return submitted && this.isPublisherSubmissionContextCurrent(guard);
+        } finally {
+            this.publisherSubmissionGuard = previousGuard;
+            if (this.isPublisherSubmissionContextCurrent(guard)) {
+                if (publisher) this.chunkPublisherUpdatePending = !submitted;
+                else if (!submitted) this.chunkOrderDirty = true;
             }
+            if (!submitted || this.chunkPublisherUpdatePending) this.nextChunkOrderRun = 0;
         }
+    }
 
-        return true;
+    private boolean isPublisherSubmissionContextCurrent(PublisherSubmissionGuard guard) {
+        return this.connected && this.level == guard.sourceLevel && this.chunkDeliveryEpoch == guard.sourceEpoch
+                && this.chunkOrderEpoch == guard.orderEpoch && this.chunkRadius == guard.radius
+                && Double.compare(this.x, guard.x) == 0 && Double.compare(this.y, guard.y) == 0
+                && Double.compare(this.z, guard.z) == 0;
     }
 
     private void classifyChunkForFov(long index, int dx, int dz, double dirX, double dirZ, double cosFov,
@@ -1640,6 +2392,15 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             return false;
         }
 
+        ChunkSubmissionGuard chunkGuard = this.chunkSubmissionGuard;
+        if (chunkGuard != null && chunkGuard.packet != packet) chunkGuard = null;
+        if (chunkGuard == null && packet instanceof SubChunkPacket) {
+            chunkGuard = new ChunkSubmissionGuard(packet, this.level, this.chunkDeliveryEpoch, 0L, false);
+        }
+        PublisherSubmissionGuard publisherGuard = this.publisherSubmissionGuard;
+        if (publisherGuard != null && publisherGuard.packet != packet) publisherGuard = null;
+        Location landing = this.awaitingWorldLanding
+                && packet instanceof MovePlayerPacket move && this.isWorldLandingPosition(move) ? this.teleportPosition : null;
         packet = packet.clone();
         packet.protocol = this.protocol;
         packet.gameVersion = this.gameVersion;
@@ -1652,17 +2413,40 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             }
         }
 
-        if(Server.getInstance().minimumProtocol < ProtocolInfo.v1_1_0 && this.protocol < ProtocolInfo.v1_1_0 && !(Objects.requireNonNull(ProtocolInfo.oldProtocolInfo.get(this.protocol))).containsKey(packet.getClass())){
+        if (chunkGuard != null && !this.isChunkSubmissionContextCurrent(chunkGuard.sourceLevel,
+                chunkGuard.sourceEpoch, chunkGuard.index, chunkGuard.tracked)) {
             return false;
-            //0.15 闪退由玩家进服过程中有玩家移动导致
+        }
+        if (publisherGuard != null && !this.isPublisherSubmissionContextCurrent(publisherGuard)) {
+            return false;
         }
 
+        if(Server.getInstance().minimumProtocol < ProtocolInfo.v1_1_0 && this.protocol < ProtocolInfo.v1_1_0) {
+            Map<Class<? extends DataPacket>, Byte> legacyPackets = ProtocolInfo.oldProtocolInfo.get(this.protocol);
+            if (legacyPackets == null || !legacyPackets.containsKey(packet.getClass())) {
+                return false;
+                //0.15 闪退由玩家进服过程中有玩家移动导致
+            }
+        }
         if (Nukkit.DEBUG > 2 /*&& !server.isIgnoredPacket(packet.getClass())*/) {
             log.trace("Outbound {}: {}", this.getName(), packet);
         }
 
-        this.networkSession.sendPacket(packet);
+        if (landing != null) {
+            if (!this.connected || this.teleportPosition != landing || this.level != landing.level) return false;
+            this.pendingWorldPosition = (MovePlayerPacket) packet;
+        } else {
+            this.networkSession.sendPacket(packet);
+        }
         return true;
+    }
+
+    @OnlyNetEase
+    private boolean isWorldLandingPosition(MovePlayerPacket move) {
+        return !this.dimensionFix560 && this.teleportPosition != null && move.eid == this.getId()
+                && (move.mode == MovePlayerPacket.MODE_TELEPORT || move.mode == MovePlayerPacket.MODE_RESET)
+                && move.x == (float) this.teleportPosition.x && move.z == (float) this.teleportPosition.z
+                && move.y == (float) (this.teleportPosition.y + this.getBaseOffset());
     }
 
     public int dataPacket(DataPacket packet, boolean needACK) {
@@ -1785,8 +2569,14 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             return false;
         }
 
+        Vector3 previousSleeping = this.sleeping;
         this.sleeping = pos.clone();
-        this.teleport(new Location(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5, this.yaw, this.pitch, this.headYaw, this.level), null);
+        this.recalculateBoundingBox(false);
+        if (!this.teleport(new Location(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5, this.yaw, this.pitch, this.headYaw, this.level), null)) {
+            this.sleeping = previousSleeping;
+            this.recalculateBoundingBox(false);
+            return false;
+        }
 
         this.setDataProperty( new IntPositionEntityData(DATA_PLAYER_BED_POSITION, (int) pos.x, (int) pos.y, (int) pos.z));
 
@@ -1815,7 +2605,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             level = ((Position) pos).getLevel();
         }
         this.spawnPosition = new Position(pos.x, pos.y, pos.z, level);
-        this.sendSpawnPos((int) pos.x, (int) pos.y, (int) pos.z, level.getDimension());
+        this.sendSpawnPos(this.spawnPosition);
     }
 
     /**
@@ -1838,49 +2628,190 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 level = this.level;
             }
             this.spawnBlockPosition = new Position(spawnBlock.x, spawnBlock.y, spawnBlock.z, level);
-            SetSpawnPositionPacket pk = new SetSpawnPositionPacket();
-            pk.spawnType = SetSpawnPositionPacket.TYPE_PLAYER_SPAWN;
-            pk.x = this.spawnBlockPosition.getFloorX();
-            pk.y = this.spawnBlockPosition.getFloorY();
-            pk.z = this.spawnBlockPosition.getFloorZ();
-            pk.dimension = this.spawnBlockPosition.level.getDimension();
-            this.dataPacket(pk);
+            this.sendSpawnPos(this.spawnBlockPosition);
         }
     }
 
-    /**
-     * Internal: Send player spawn position
-     */
-    private void sendSpawnPos(int x, int y, int z, int dimension) {
+    private void sendSpawnPos(Position pos) {
         SetSpawnPositionPacket pk = new SetSpawnPositionPacket();
         pk.spawnType = SetSpawnPositionPacket.TYPE_PLAYER_SPAWN;
-        pk.x = x;
-        pk.y = y;
-        pk.z = z;
-        pk.dimension = dimension;
+        pk.x = pos.getFloorX();
+        pk.y = pos.getFloorY();
+        pk.z = pos.getFloorZ();
+        pk.dimension = pos.level.getDimension();
         this.dataPacket(pk);
     }
 
     public void stopSleep() {
         if (this.sleeping != null) {
-            this.server.getPluginManager().callEvent(new PlayerBedLeaveEvent(this, this.level.getBlock(this.sleeping)));
+            Level sleepingLevel = this.level;
+            try {
+                this.server.getPluginManager().callEvent(new PlayerBedLeaveEvent(
+                        this, sleepingLevel.getBlock(this.sleeping, false)));
+            } finally {
+                this.sleeping = null;
+                if(this.protocol <= ProtocolInfo.v_0_15_10){
+                    this.setDataProperty(new IntPositionEntityData(DATA_PLAYER_BED_POSITION_014, 0, 0, 0));
+                }else{
+                    this.removeDataProperty(this.protocol, DATA_PLAYER_BED_POSITION);
+                }
+                this.setDataFlag(DATA_PLAYER_FLAGS, DATA_PLAYER_FLAG_SLEEP, false);
+                this.recalculateBoundingBox(false);
+                sleepingLevel.sleepTicks = 0;
 
-            this.sleeping = null;
-            if(this.protocol <= ProtocolInfo.v_0_15_10){
-                this.setDataProperty(new IntPositionEntityData(DATA_PLAYER_BED_POSITION_014, 0, 0, 0));
-            }else{
-                this.removeDataProperty(DATA_PLAYER_BED_POSITION);
+                try {
+                    this.relocateBlockedBedWake();
+                } catch (RuntimeException failure) {
+                    log.warn("module=core event=bed_wake_refused player={} world={} x={} y={} z={} reason={}",
+                            this.getName(), this.level == null ? "unknown" : this.level.getFolderName(),
+                            this.x, this.y, this.z, failure.getClass().getSimpleName());
+                } finally {
+                    // A relocation listener may have started a new sleep: do not animate it awake.
+                    if (this.sleeping == null) {
+                        AnimatePacket pk = new AnimatePacket();
+                        pk.eid = this.protocol <= ProtocolInfo.v_1_0_0 ? 0 : this.id;
+                        pk.action = AnimatePacket.Action.WAKE_UP;// Wake up id=3
+                        this.dataPacket(pk);
+                    }
+                }
             }
-
-            this.setDataFlag(DATA_PLAYER_FLAGS, DATA_PLAYER_FLAG_SLEEP, false);
-
-            this.level.sleepTicks = 0;
-
-            AnimatePacket pk = new AnimatePacket();
-            pk.eid = this.protocol <= ProtocolInfo.v_1_0_0 ? 0 : this.id;
-            pk.action = AnimatePacket.Action.WAKE_UP;// Wake up id=3
-            this.dataPacket(pk);
         }
+    }
+
+    /** Best effort: failure or plugin cancellation never suppresses wake or grants immunity. */
+    private void relocateBlockedBedWake() {
+        if (!this.isOnline() || !this.isAlive() || this.sleeping != null) return;
+        NetworkPlayerSession wakeSession = this.getNetworkSession();
+        Location current = this.getLocation();
+        if (this.hasLoadedStandingBedSpace(current)) {
+            return;
+        }
+        Level currentLevel = current.getLevel();
+        if (currentLevel == null || !Double.isFinite(current.x)
+                || !Double.isFinite(current.y) || !Double.isFinite(current.z)) {
+            return;
+        }
+        int centerX = current.getFloorX();
+        int centerY = current.getFloorY();
+        int centerZ = current.getFloorZ();
+        // Never use the old bed vector: a sleeper may have changed level or position.
+        for (int ring = 0; ring <= 2; ring++) {
+            for (int dx = -ring; dx <= ring; dx++) {
+                for (int dz = -ring; dz <= ring; dz++) {
+                    if (Math.max(Math.abs(dx), Math.abs(dz)) != ring) continue;
+                    double x = centerX + dx + 0.5;
+                    double z = centerZ + dz + 0.5;
+                    if (!this.hasLoadedBedWakeHalo(currentLevel, x, z)) continue;
+                    for (int supportY = centerY - 1; supportY <= centerY; supportY++) {
+                        Block support = currentLevel.getBlock(centerX + dx, supportY, centerZ + dz, false);
+                        if (isBedWakeHazard(support) || support.canPassThrough()) continue;
+                        AxisAlignedBB supportBox = support.getCollisionBoundingBox();
+                        if (supportBox == null) continue;
+                        double y = supportBox.getMaxY();
+                        // At most the local floor/bed surface, never an upward roof scan.
+                        if (y < current.y - 1 || y > current.y + 0.5625) continue;
+                        Location candidate = new Location(x, y, z, this.yaw, this.pitch, this.headYaw, currentLevel);
+                        if (!this.hasLoadedStandingBedSpace(candidate)) continue;
+                        PlayerTeleportEvent event = new PlayerTeleportEvent(
+                                this, current, candidate, TeleportCause.PLUGIN);
+                        this.server.getPluginManager().callEvent(event);
+                        // Respect a listener's own teleport, quit, death or newly entered bed.
+                        if (this.level != currentLevel || this.x != current.x
+                                || this.y != current.y || this.z != current.z || this.sleeping != null
+                                || !this.isOnline() || !this.isAlive()
+                                || this.getNetworkSession() != wakeSession) return;
+                        if (!event.isCancelled() && this.hasLoadedStandingBedTeleportSpace(event.getTo())) {
+                            this.teleport(event.getTo(), null); // The standard event was already fired once.
+                        }
+                        return; // Cancellation must not be bypassed with another candidate.
+                    }
+                }
+            }
+        }
+    }
+
+    /** Match Player.teleport's existing integral-Y adjustment before authorizing its final target. */
+    private boolean hasLoadedStandingBedTeleportSpace(Location target) {
+        if (target == null) return false;
+        double y = target.y == target.getFloorY() ? target.y + 0.00001 : target.y;
+        return this.hasLoadedStandingBedSpace(new Location(
+                target.x, y, target.z, target.yaw, target.pitch, target.headYaw, target.getLevel()));
+    }
+
+    /** Shape getters may read neighbouring blocks: require their horizontal halo first. */
+    private boolean hasLoadedBedWakeHalo(Level level, double x, double z) {
+        double radius = super.getWidth() * this.scale / 2d;
+        if (level == null || !Double.isFinite(x) || !Double.isFinite(z)
+                || !Double.isFinite(radius) || radius <= 0 || radius > 4
+                || Math.abs(x) > ENTITY_COORDINATES_MAX_VALUE - 8
+                || Math.abs(z) > ENTITY_COORDINATES_MAX_VALUE - 8) {
+            return false;
+        }
+        int minChunkX = (NukkitMath.floorDouble(x - radius) - 1) >> 4;
+        int maxChunkX = (NukkitMath.floorDouble(x + radius) + 1) >> 4;
+        int minChunkZ = (NukkitMath.floorDouble(z - radius) - 1) >> 4;
+        int maxChunkZ = (NukkitMath.floorDouble(z + radius) + 1) >> 4;
+        for (int cx = minChunkX; cx <= maxChunkX; cx++) {
+            for (int cz = minChunkZ; cz <= maxChunkZ; cz++) {
+                BaseFullChunk chunk = level.getChunkIfLoaded(cx, cz);
+                if (chunk == null || !chunk.isInitialized() || !chunk.isGenerated()
+                        || !chunk.isPopulated()) return false;
+            }
+        }
+        return true;
+    }
+
+    /** Full standing body, independent of the sleeper's preceding sneak/swim/glide pose. */
+    private boolean hasLoadedStandingBedSpace(Location position) {
+        if (position == null || !Double.isFinite(position.y)
+                || !this.hasLoadedBedWakeHalo(position.getLevel(), position.x, position.z)) return false;
+        Level level = position.getLevel();
+        double radius = super.getWidth() * this.scale / 2d;
+        double height = 1.8d * this.scale;
+        if (!Double.isFinite(height) || height <= 0 || height > 16) return false;
+        double epsilon = 0.000001;
+        // Native teleports raise integral feet Y by 1E-5; this still counts as floor support.
+        double supportEpsilon = 0.0001;
+        AxisAlignedBB body = new SimpleAxisAlignedBB(
+                position.x - radius + epsilon, position.y + epsilon, position.z - radius + epsilon,
+                position.x + radius - epsilon, position.y + height - epsilon, position.z + radius - epsilon);
+        AxisAlignedBB feet = new SimpleAxisAlignedBB(
+                body.getMinX(), position.y - supportEpsilon, body.getMinZ(),
+                body.getMaxX(), position.y + epsilon, body.getMaxZ());
+        int minX = NukkitMath.floorDouble(body.getMinX());
+        int maxX = NukkitMath.floorDouble(body.getMaxX());
+        int minY = NukkitMath.floorDouble(position.y - supportEpsilon);
+        int maxY = NukkitMath.floorDouble(body.getMaxY());
+        int minZ = NukkitMath.floorDouble(body.getMinZ());
+        int maxZ = NukkitMath.floorDouble(body.getMaxZ());
+        if (minY < level.getMinBlockY() || maxY > level.getMaxBlockY()) return false;
+        if ((long) (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1) > 512) return false;
+        boolean supported = false;
+        for (int x = minX; x <= maxX; x++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                for (int y = minY; y <= maxY; y++) {
+                    for (int layer = 0; layer <= 1; layer++) {
+                        Block block = level.getBlock(x, y, z, layer, false);
+                        if (isBedWakeHazard(block)) return false;
+                        if (block.canPassThrough()) continue;
+                        AxisAlignedBB box = block.getCollisionBoundingBox();
+                        if (box == null) continue;
+                        if (box.intersectsWith(body)) return false;
+                        if (box.getMaxY() <= position.y + supportEpsilon && box.intersectsWith(feet)) supported = true;
+                    }
+                }
+            }
+        }
+        return supported;
+    }
+
+    private static boolean isBedWakeHazard(Block block) {
+        return block.isLiquid() || switch (block.getId()) {
+            case BlockID.FIRE, BlockID.SOUL_FIRE, BlockID.CACTUS, BlockID.MAGMA,
+                    BlockID.CAMPFIRE_BLOCK, BlockID.SOUL_CAMPFIRE_BLOCK,
+                    BlockID.SWEET_BERRY_BUSH, BlockID.WITHER_ROSE, BlockID.POWDER_SNOW -> true;
+            default -> false;
+        };
     }
 
     public Vector3 getSleepingPos() {
@@ -1990,6 +2921,13 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         if (ev.isCancelled()) {
             return false;
         }
+
+        // Resolve transient items under the accepted transition's old mode: recover finite
+        // items and discard creative items before a delayed close can use the new mode.
+        // Cancelled transitions must leave the inventory available to its current owner.
+        this.resetTransientItemUse();
+        this.resetCraftingGridType();
+        this.resolveOpenTradeInputs();
 
         this.gamemode = gamemode;
 
@@ -2116,6 +3054,23 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     }
 
     /**
+     * 模式切换边界上按旧模式结算已打开交易界面的输入槽：创造物品丢弃、
+     * 有限物品收回背包；交易会话保持打开，与工作站窗口的结算方式一致。
+     * Resolve open trade inputs at a mode-switch boundary under the old mode, so a
+     * delayed close under the new mode cannot resurrect or destroy them; the trade
+     * session itself stays open, mirroring how station windows are resolved.
+     */
+    private void resolveOpenTradeInputs() {
+        TradeInventory tradeInventory = this.getTradeInventory();
+        if (tradeInventory == null) {
+            return;
+        }
+        this.returnUiItems(tradeInventory.getItem(0), tradeInventory.getItem(1));
+        tradeInventory.clear(0);
+        tradeInventory.clear(1);
+    }
+
+    /**
      * Send adventure settings
      */
     public void sendSettings() {
@@ -2149,6 +3104,11 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         return this.gamemode == SPECTATOR;
     }
 
+    @Override
+    public boolean canFreeze() {
+        return !this.isSpectator() && super.canFreeze();
+    }
+
     /**
      * Check player game mode
      *
@@ -2165,6 +3125,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
      * <p>
      * Wind Charged / Weaving / Oozing / Infested were introduced in 1.21.0
      * (protocol v685); sending them to older clients crashes the client.
+     * Freezing was introduced in 1.26.70 (protocol v2259).
      *
      * @param effectId effect id to check
      * @return whether the player's client can receive a packet for this effect
@@ -2174,9 +3135,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             return effectId != Effect.WIND_CHARGED
                     && effectId != Effect.WEAVING
                     && effectId != Effect.OOZING
-                    && effectId != Effect.INFESTED;
+                    && effectId != Effect.INFESTED
+                    && effectId != Effect.FREEZING;
         }
-        return true;
+        return this.protocol >= ProtocolInfo.v1_26_70 || effectId != Effect.FREEZING;
     }
 
     @Override
@@ -2210,9 +3172,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             int minX = NukkitMath.floorDouble(bb.getMinX());
             int minY = NukkitMath.floorDouble(bb.getMinY());
             int minZ = NukkitMath.floorDouble(bb.getMinZ());
-            int maxX = NukkitMath.ceilDouble(bb.getMaxX());
-            int maxY = NukkitMath.ceilDouble(bb.getMaxY());
-            int maxZ = NukkitMath.ceilDouble(bb.getMaxZ());
+            int maxX = NukkitMath.floorDouble(bb.getMaxX());
+            int maxY = NukkitMath.floorDouble(bb.getMaxY());
+            int maxZ = NukkitMath.floorDouble(bb.getMaxZ());
 
             for (int z = minZ; z <= maxZ; ++z) {
                 for (int x = minX; x <= maxX; ++x) {
@@ -2248,7 +3210,6 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         boolean netherPortal = false;
         boolean endPortal = false;
         boolean scaffolding = false;
-        boolean powderSnow = false;
 
         for (Block block : getCollisionHelper().getCollisionBlocks()) {
             switch (block.getId()) {
@@ -2261,13 +3222,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 case Block.SCAFFOLDING:
                     scaffolding = true;
                     break;
-                case Block.POWDER_SNOW:
-                    powderSnow = true;
-                    break;
             }
 
-            block.onEntityCollide(this);
-            block.getLevelBlockAtLayer(1).onEntityCollide(this);
+            this.handleBlockCollision(block);
         }
 
         this.setDataFlag(DATA_FLAGS_EXTENDED, DATA_FLAG_IN_SCAFFOLDING, scaffolding);
@@ -2307,7 +3264,8 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 } else {
                     Level end = this.getServer().getLevelByName("the_end");
                     if (end != null) {
-                        Position pos = new Position(100.5, 49, 0.5, end);
+                        Vector3 endSpawn = End.spawnPoint();
+                        Position pos = new Position(endSpawn.getX() + 0.5, endSpawn.getY() - 1, endSpawn.getZ() + 0.5, end);
 
                         FullChunk chunk = end.getChunk(pos.getChunkX(), pos.getChunkZ(), false);
                         if (chunk == null || !(chunk.isGenerated() || chunk.isPopulated())) {
@@ -2375,19 +3333,33 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 }
 
                 if (server.vanillaPortals) {
+                    final Position portalTarget = this.portalPos;
+                    if (portalTarget == null) {
+                        return;
+                    }
                     this.inPortalTicks = 81;
+                    final Level portalOrigin = this.level;
                     this.getServer().getScheduler().scheduleAsyncTask(InternalPlugin.INSTANCE, new AsyncTask() {
                         @Override
                         public void onRun() {
-                            Position foundPortal = BlockNetherPortal.findNearestPortal(portalPos);
+                            Position foundPortal = BlockNetherPortal.findNearestPortal(portalTarget);
                             getServer().getScheduler().scheduleTask(InternalPlugin.INSTANCE, () -> {
+                                // 目标对象同时标识本次请求，旧回调不能传送玩家或清理新请求。
+                                // The target identifies this attempt; stale callbacks must not teleport or clear a newer attempt.
+                                if (portalPos != portalTarget) {
+                                    return;
+                                }
+                                portalPos = null;
+                                if (!isOnline() || !isAlive() || level != portalOrigin) {
+                                    inPortalTicks = 0;
+                                    return;
+                                }
                                 if (foundPortal == null) {
-                                    BlockNetherPortal.spawnPortal(portalPos);
-                                    teleport(portalPos.add(1.5, 1, 0.5), TeleportCause.NETHER_PORTAL);
+                                    BlockNetherPortal.spawnPortal(portalTarget);
+                                    teleport(portalTarget.add(1.5, 1, 0.5), TeleportCause.NETHER_PORTAL);
                                 } else {
                                     teleport(BlockNetherPortal.getSafePortal(foundPortal), TeleportCause.NETHER_PORTAL);
                                 }
-                                portalPos = null;
                             });
                         }
                     });
@@ -2403,38 +3375,13 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 }
             }
         }
-
-        if (this.getFreezingTicks() < 140 && powderSnow) {
-            if (getFreezingTicks() == 0) {
-                this.setSprinting(false);
-            }
-            this.addFreezingTicks(1);
-            EntityFreezeEvent event = new EntityFreezeEvent(this);
-            this.server.getPluginManager().callEvent(event);
-            if (!event.isCancelled()) {
-                this.addMovementSpeedModifier(EntityMovementSpeedModifier.of(EntityMovementSpeedModifier.FREEZING, getFreezingTicks() * (float) -3.58e-4, EntityMovementSpeedModifier.Operation.ADD));
-            }
-        }
-        if (!powderSnow) {
-            if (this.getFreezingTicks() > 0) {
-                this.addFreezingTicks(-1);
-                this.addMovementSpeedModifier(EntityMovementSpeedModifier.of(EntityMovementSpeedModifier.FREEZING, getFreezingTicks() * (float) -3.58e-4, EntityMovementSpeedModifier.Operation.ADD));
-            } else {
-                this.removeMovementSpeedModifier(EntityMovementSpeedModifier.FREEZING);
-            }
-        }
-
-        if (this.getFreezingTicks() == 140 && this.getServer().getTick() % 40 == 0) {
-            this.attack(new EntityDamageEvent(this, DamageCause.FREEZING, getFrostbiteInjury()));
-        }
     }
 
     /**
      * Internal: Check nearby entities and try to pick them up
      */
     protected void checkNearEntities() {
-        Entity[] e = this.level.getNearbyEntities(this.boundingBox.grow(1, 0.5, 1), this);
-        for (Entity entity : e) {
+        for (Entity entity : CollisionHelper.getPickupEntities(this.level, this.boundingBox.grow(1, 0.5, 1), false)) {
             //entity.scheduleUpdate();
 
             if (!entity.isAlive()) {
@@ -2443,6 +3390,107 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
             this.pickupEntity(entity, true);
         }
+    }
+
+    /** Two pose-independent bands tolerate client/server stance disagreement and foot contact. */
+    private boolean isMovementBlocked(double dx, double dy, double dz) {
+        if (this.isSpectator() || this.noClip || this.riding != null
+                || !this.server.getServerConfig().playerSettings().movementCollisionCheck()) {
+            return false;
+        }
+
+        AxisAlignedBB box = this.boundingBox.getOffsetBoundingBox(dx, dy, dz);
+        double scale = Math.min(1, this.getScale());
+        double tolerance = this.movementCollisionTolerance(box);
+        AxisAlignedBB probe = box.shrink(tolerance, 0, tolerance);
+        double fromFeet = this.boundingBox.getMinY();
+        double feet = box.getMinY();
+        double coreTop = (LOW_PROFILE_HEIGHT - MOVEMENT_COLLISION_TOLERANCE) * scale;
+        probe.setMinY(feet + MOVEMENT_COLLISION_TOLERANCE * scale);
+        probe.setMaxY(feet + coreTop);
+        double step = this.getStepHeight() * scale;
+        if (this.collidesWithSolid(probe, null)) {
+            probe.setMinY(feet + step);
+            probe.setMaxY(feet + STANDING_HEIGHT * scale - step);
+            if (this.collidesWithSolid(probe, null)) {
+                return true;
+            }
+        }
+
+        // Merged long steps do not describe a single vertical path. Allow either ordering of
+        // short horizontal/vertical motion, including jumping onto blocks and leaving overhangs.
+        if (dy == 0 || dx * dx + dz * dz > 1 || this.isGliding() || this.riptideTicks > 0
+                || (this.adventureSettings != null && this.adventureSettings.get(Type.FLYING))) {
+            return false;
+        }
+        AxisAlignedBB occupied = null;
+        if (dy < 0) {
+            probe.setMinY(feet + step);
+            probe.setMaxY(fromFeet + step);
+        } else {
+            probe.setMinY(fromFeet + coreTop);
+            probe.setMaxY(feet + coreTop);
+            // A piston may insert a block into the old core before lifting the player out.
+            occupied = this.boundingBox.shrink(tolerance, 0, tolerance);
+            occupied.setMinY(fromFeet + MOVEMENT_COLLISION_TOLERANCE * scale);
+            occupied.setMaxY(fromFeet + coreTop);
+        }
+        if (!this.collidesWithSolid(probe, occupied)) {
+            return false;
+        }
+        return (dx == 0 && dz == 0)
+                || this.collidesWithSolid(probe.getOffsetBoundingBox(-dx, 0, -dz), occupied);
+    }
+
+    private double movementCollisionTolerance(AxisAlignedBB box) {
+        float coordinate = (float) Math.max(Math.max(Math.abs(box.getMinX()), Math.abs(box.getMaxX())),
+                Math.max(Math.abs(box.getMinZ()), Math.abs(box.getMaxZ())));
+        // Never invert the horizontal probe for a small player at far float coordinates.
+        double maxTolerance = Math.min(0.25, Math.min(box.getMaxX() - box.getMinX(),
+                box.getMaxZ() - box.getMinZ()) * 0.45);
+        return Math.min(maxTolerance, Math.max(MOVEMENT_COLLISION_TOLERANCE * Math.min(1, this.getScale()),
+                2 * Math.ulp(coordinate)));
+    }
+
+    private boolean collidesWithSolid(AxisAlignedBB probe, AxisAlignedBB occupied) {
+        if (!this.level.hasCollision(this, probe, false)) {
+            return false;
+        }
+        return !CollisionHelper.getCollisionBlocks(this.level, probe, this, true, false, block -> {
+            int id = block.getId();
+            return !block.canPassThrough() && id != BlockID.SCAFFOLDING && id != BlockID.POWDER_SNOW
+                    && (occupied == null || !block.collidesWithBB(occupied));
+        }).isEmpty();
+    }
+
+    private void groundBlockedMovement() {
+        double tolerance = this.movementCollisionTolerance(this.boundingBox);
+        AxisAlignedBB feet = this.boundingBox.shrink(tolerance, 0, tolerance);
+        double feetY = feet.getMinY();
+        feet.setMaxY(feetY + this.getStepHeight() * Math.min(1, this.getScale()));
+        feet.setMinY(feetY - 0.75);
+        // Keep the exposed-top rule: body contact with a stacked wall cannot ground a player.
+        this.onGround = CollisionHelper.hasExposedBlockSupport(this.level, this, feet);
+        this.isCollided = this.onGround;
+        this.updateFallState(this.onGround);
+    }
+
+    private Location liftOntoSupport(Location pos) {
+        AxisAlignedBB feet = this.boundingBox.clone();
+        feet.setMaxY(feet.getMinY() + this.getStepHeight() * Math.min(1, this.getScale()));
+        double top = feet.getMinY();
+        for (AxisAlignedBB shape : CollisionHelper.getCollisionCubes(this.level, this, feet)) {
+            if (shape.getMaxY() <= feet.getMaxY()) {
+                top = Math.max(top, shape.getMaxY());
+            }
+        }
+        double lift = top - feet.getMinY();
+        // 重同步必须接受门禁允许的姿态，不能用完整站立盒再次拒绝低顶棚。
+        // Resync must accept every pose admitted by the movement gate, including under low ceilings.
+        if (lift <= 0 || this.isMovementBlocked(0, lift, 0)) {
+            return pos;
+        }
+        return new Location(pos.x, pos.y + lift, pos.z, pos.yaw, pos.pitch, pos.headYaw, pos.level);
     }
 
     protected void handleMovement(Vector3 clientPos, int tickDiff) {
@@ -2459,37 +3507,8 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
         double distanceSquared = clientPos.distanceSquared(this);
         if (distanceSquared == 0) {
-            if (this.lastYaw != this.yaw || this.lastPitch != this.pitch) {
-                if (!this.firstMove) {
-                    Location from = new Location(this.x, this.y, this.z, this.lastYaw, this.lastPitch, this.level);
-                    Location to = this.getLocation();
-
-                    PlayerMoveEvent moveEvent = new PlayerMoveEvent(this, from, to);
-                    this.server.getPluginManager().callEvent(moveEvent);
-
-                    if (moveEvent.isCancelled()) {
-                        this.teleport(from, null);
-                        return;
-                    }
-
-                    this.lastYaw = to.yaw;
-                    this.lastPitch = to.pitch;
-
-                    if (!to.equals(moveEvent.getTo())) { // If plugins modify the destination
-                        this.teleport(moveEvent.getTo(), null);
-                    } else {
-                        this.needSendRotation = true;
-                    }
-                } else {
-                    this.lastYaw = this.yaw;
-                    this.lastPitch = this.pitch;
-                    this.needSendRotation = true;
-                    this.firstMove = false;
-                }
-            }
-
-            if (this.speed == null) speed = new Vector3(0, 0, 0);
-            else this.speed.setComponents(0, 0, 0);
+            this.movementBlockedSinceTick = -1;
+            this.handleStationaryInput();
             return;
         }
 
@@ -2518,13 +3537,23 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             }
         }
 
+        Vector3 correctedClientPos = this.correctDeniedCreativeBreakMovement(clientPos);
+        boolean correctedDeniedCreativeBreak = correctedClientPos.y - clientPos.y
+                > CREATIVE_BREAK_CORRECTION_TOLERANCE;
+        clientPos = correctedClientPos;
+
         double dx = clientPos.x - this.x;
         double dy = clientPos.y - this.y;
         double dz = clientPos.z - this.z;
 
         // fastMove collision resolution + speed check on server correction amount (EC pattern)
+        boolean blocked = false;
         if (!revert) {
-            this.fastMove(dx, dy, dz);
+            blocked = this.isMovementBlocked(dx, dy, dz);
+            if (!blocked) {
+                this.movementBlockedSinceTick = -1;
+                this.fastMove(dx, dy, dz);
+            }
 
             // Calculate server correction amount (how much fastMove deviated from client position)
             double diffX = this.x - clientPos.x;
@@ -2547,18 +3576,42 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     }
                 }
 
-                // Accept client position (revert flag handles correction at end)
-                this.x = clientPos.x;
-                this.y = clientPos.y;
-                this.z = clientPos.z;
-                this.boundingBox.setBounds(this.x - 0.3, this.y, this.z - 0.3, this.x + 0.3, this.y + this.getHeight(), this.z + 0.3);
-
-                this.checkChunks();
+                if (!blocked) {
+                    // Accept client position (revert flag handles correction at end).
+                    this.x = clientPos.x;
+                    this.y = clientPos.y;
+                    this.z = clientPos.z;
+                    this.recalculateBoundingBox(false);
+                    this.checkChunks();
+                } else if (!revert) {
+                    int tick = this.server.getTick();
+                    if (this.movementBlockedSinceTick < 0) {
+                        this.movementBlockedSinceTick = tick;
+                    }
+                    boolean stuck = distanceSquared > MOVEMENT_DESYNC_STUCK_SQUARED
+                            && tick - this.movementBlockedSinceTick >= MOVEMENT_DESYNC_TICKS;
+                    if (distanceSquared > MOVEMENT_DESYNC_LIMIT_SQUARED || stuck) {
+                        PlayerInvalidMoveEvent ev = new PlayerInvalidMoveEvent(this, true);
+                        this.getServer().getPluginManager().callEvent(ev);
+                        revert = !ev.isCancelled() && ev.isRevert();
+                        this.movementBlockedSinceTick = -1;
+                        if (revert) {
+                            server.getLogger().debug(username + ": blocked position diverged, distanceSquared=" + distanceSquared);
+                        }
+                    }
+                    if (!revert) {
+                        this.groundBlockedMovement();
+                        this.handleStationaryInput();
+                        return;
+                    }
+                }
             }
 
             // Ground check
             if (!this.isSpectator() && (!this.onGround || dy != 0)) {
                 AxisAlignedBB bb = this.boundingBox.clone();
+                // Only exposed faces below the feet support a player; wall/head contacts do not.
+                bb.setMaxY(bb.getMinY() + 1.0E-4);
                 bb.setMinY(bb.getMinY() - 0.75);
 
                 // Hack: fix fall damage from walls while falling
@@ -2569,7 +3622,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     bb.setMaxZ(bb.getMaxZ() - 0.1);
                 }
 
-                this.onGround = CollisionHelper.hasCollisionBlocks(this.level, this, bb);
+                this.onGround = CollisionHelper.hasExposedBlockSupport(this.level, this, bb);
             }
 
             this.isCollided = this.onGround;
@@ -2631,10 +3684,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 } else {
                     //1.7.0-
                     this.addMovement(this.x, this.y, this.z, this.yaw, this.pitch, this.headYaw,
-                            this.getViewers().values()
-                                    .stream()
-                                    .filter(p -> p.protocol < ProtocolInfo.v1_7_0)
-                                    .collect(Collectors.toList()));
+                            this.legacyMovementViewers());
                     //1.7.0+
                     this.broadcastMovement();
                 }
@@ -2652,10 +3702,16 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
         // Unified revert handling (EC pattern: MODE_NORMAL for softer correction)
         if (revert) {
+            this.movementBlockedSinceTick = -1;
+            if (blocked) {
+                // This input never changed the authoritative position; lastXYZ may be unseeded.
+                from = this.liftOntoSupport(new Location(this.x, this.y, this.z, from.yaw, from.pitch, this.level));
+                this.firstMove = false;
+            }
             this.x = from.x;
             this.y = from.y;
             this.z = from.z;
-            this.boundingBox.setBounds(this.x - 0.3, this.y, this.z - 0.3, this.x + 0.3, this.y + this.getHeight(), this.z + 0.3);
+            this.recalculateBoundingBox(false);
 
             this.lastX = from.x;
             this.lastY = from.y;
@@ -2675,13 +3731,21 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 this.speed.setComponents(0, 0, 0);
             }
         } else {
-            this.forceMovement = null;
+            if (correctedDeniedCreativeBreak) {
+                Location correction = this.getLocation().add(0, 0.00001, 0);
+                this.sendPosition(correction, MovePlayerPacket.MODE_NORMAL);
+                this.forceMovement = correction;
+            } else {
+                this.forceMovement = null;
+            }
 
             if (this.speed == null) {
                 speed = new Vector3(from.x - to.x, from.y - to.y, from.z - to.z);
             } else {
                 this.speed.setComponents(from.x - to.x, from.y - to.y, from.z - to.z);
             }
+            this.speedSampleTick = this.server.getTick();
+            this.speedSampleTicks = Math.max(1, tickDiff);
 
             if (this.riding == null && this.inventory != null) {
                 if (this.isFoodEnabled() && distanceSquared >= 0.05 && this.getServer().getDifficulty() > 0) {
@@ -2729,10 +3793,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             int radius = 2 + Math.min(frostWalkerLevel, EnchantmentFrostWalker.MAX_FREEZE_RADIUS - 2);
             for (int coordX = this.getFloorX() - radius; coordX < this.getFloorX() + radius + 1; coordX++) {
                 for (int coordZ = this.getFloorZ() - radius; coordZ < this.getFloorZ() + radius + 1; coordZ++) {
-                    Block up = level.getBlock(coordX, this.getFloorY(), coordZ);
                     Block block = level.getBlock(coordX, this.getFloorY() - 1, coordZ);
-                    if (block instanceof BlockWater water && up.isAir()) {
-                        if (water.getFluidHeightPercent() < 0.15) {
+                    if (block instanceof BlockWater water && water.getFluidHeightPercent() < 0.15) {
+                        if (level.getBlock(coordX, this.getFloorY(), coordZ).isAir()) {
                             WaterFrostEvent ev = new WaterFrostEvent(block);
                             server.getPluginManager().callEvent(ev);
                             if (!ev.isCancelled()) {
@@ -2751,16 +3814,56 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             if (this.inSoulSand && down != BlockID.SOUL_SAND) {
                 this.inSoulSand = false;
                 this.removeMovementSpeedModifier(EntityMovementSpeedModifier.SOUL_SPEED_ENCHANTMENT);
-            } else if (!this.inSoulSand && down == BlockID.SOUL_SAND) {
-                this.inSoulSand = true;
+            } else if (down == BlockID.SOUL_SAND) {
                 float soulSpeed = (soulSpeedEnchantment.getLevel() * 0.105f) + 1.3f;
-                this.addMovementSpeedModifier(new EntityMovementSpeedModifier(EntityMovementSpeedModifier.SOUL_SPEED_ENCHANTMENT, soulSpeed, EntityMovementSpeedModifier.Operation.MULTIPLY));
+                EntityMovementSpeedModifier current = this.getMovementSpeedModifiers().get(EntityMovementSpeedModifier.SOUL_SPEED_ENCHANTMENT);
+                if (!this.inSoulSand || current == null || Float.compare(current.getValue(), soulSpeed) != 0) {
+                    this.inSoulSand = true;
+                    this.addMovementSpeedModifier(new EntityMovementSpeedModifier(EntityMovementSpeedModifier.SOUL_SPEED_ENCHANTMENT, soulSpeed, EntityMovementSpeedModifier.Operation.MULTIPLY));
+                }
+            }
+        } else if (this.inSoulSand) {
+            this.inSoulSand = false;
+            this.removeMovementSpeedModifier(EntityMovementSpeedModifier.SOUL_SPEED_ENCHANTMENT);
+        }
+    }
+
+    private void handleStationaryInput() {
+        if (this.lastYaw != this.yaw || this.lastPitch != this.pitch) {
+            if (!this.firstMove) {
+                Location from = new Location(this.x, this.y, this.z, this.lastYaw, this.lastPitch, this.level);
+                Location to = this.getLocation();
+                PlayerMoveEvent moveEvent = new PlayerMoveEvent(this, from, to);
+                this.server.getPluginManager().callEvent(moveEvent);
+                if (moveEvent.isCancelled()) {
+                    this.teleport(from, null);
+                    return;
+                }
+                this.lastYaw = to.yaw;
+                this.lastPitch = to.pitch;
+                if (!to.equals(moveEvent.getTo())) {
+                    this.teleport(moveEvent.getTo(), null);
+                } else {
+                    this.needSendRotation = true;
+                }
+            } else {
+                // Seed the rollback position when the first input only changes rotation.
+                this.lastX = this.x;
+                this.lastY = this.y;
+                this.lastZ = this.z;
+                this.lastYaw = this.yaw;
+                this.lastPitch = this.pitch;
+                this.needSendRotation = true;
+                this.firstMove = false;
             }
         }
+        if (this.speed == null) this.speed = new Vector3(0, 0, 0);
+        else this.speed.setComponents(0, 0, 0);
     }
 
     protected void resetClientMovement() {
         this.newPosition = null;
+        this.movementBlockedSinceTick = -1;
     }
 
     protected void setLastLocation(Location location) {
@@ -2770,6 +3873,17 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         this.lastYaw = location.getYaw();
         this.lastHeadYaw = location.getHeadYaw();
         this.lastPitch = location.getPitch();
+    }
+
+    private List<Player> legacyMovementViewers() {
+        Collection<Player> currentViewers = this.getViewers().values();
+        List<Player> legacyViewers = new ArrayList<>();
+        for (Player viewer : currentViewers) {
+            if (viewer.protocol < ProtocolInfo.v1_7_0) {
+                legacyViewers.add(viewer);
+            }
+        }
+        return legacyViewers;
     }
 
     @Override
@@ -2847,10 +3961,42 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 Attribute.getAttribute(Attribute.MAX_HEALTH).setMaxValue(this.getMaxHealth()).setValue(health > 0 ? (health < getMaxHealth() ? health : getMaxHealth()) : 0),
                 Attribute.getAttribute(Attribute.MAX_HUNGER).setValue(this.foodData.getLevel()).setDefaultValue(this.foodData.getMaxLevel()),
                 Attribute.getAttribute(Attribute.MOVEMENT_SPEED).setValue(this.speedToSend).setDefaultValue(this.getMovementSpeed()),
+                this.knockBackResistanceAttributeEntry(),
                 Attribute.getAttribute(Attribute.EXPERIENCE_LEVEL).setValue(this.expLevel),
                 Attribute.getAttribute(Attribute.EXPERIENCE).setValue(((float) this.exp) / calculateRequireExperience(this.expLevel))
         };
         this.dataPacket(pk);
+    }
+
+    /**
+     * 上次同步给客户端的击退抗性值，[-1, 0) 表示尚未同步过。
+     * <p>
+     * Last knockback resistance value sent to the client; values in [-1, 0) mean never sent.
+     */
+    private float lastSentKnockBackResistance = -1f;
+
+    /**
+     * 构造击退抗性属性条目并更新已同步值缓存。
+     * <p>
+     * Builds the knockback resistance attribute entry and refreshes the last-sent cache.
+     */
+    private Attribute knockBackResistanceAttributeEntry() {
+        float value = Math.max(0, Math.min(1, (float) this.getKnockBackResistance()));
+        this.lastSentKnockBackResistance = value;
+        return Attribute.getAttribute(Attribute.KNOCKBACK_RESISTANCE).setValue(value);
+    }
+
+    /**
+     * 将当前击退抗性通过属性包同步给客户端，盔甲变化后调用；值未变化时跳过发包。
+     * <p>
+     * Syncs the current knockback resistance to the client via the attribute packet, called after armour changes; skips the packet when the value is unchanged.
+     */
+    public void sendKnockBackResistanceAttribute() {
+        float value = Math.max(0f, Math.min(1f, (float) this.getKnockBackResistance()));
+        if (value == this.lastSentKnockBackResistance) {
+            return;
+        }
+        this.setAttribute(this.knockBackResistanceAttributeEntry());
     }
 
     public void sendFogStack() {
@@ -2897,10 +4043,12 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
         this.lastUpdate = currentTick;
 
-        this.failedTransactions = 0;
-        if (currentTick%20 == 0) {
-            this.failedMobEquipmentPacket = 0;
+        // Bedrock checks the selected slot after processing the tick's equipment changes.
+        if (this.usingItemSlot >= 0 && this.inventory != null && this.inventory.getHeldItemIndex() != this.usingItemSlot) {
+            this.setUsingItem(false);
         }
+
+        this.failedTransactions = 0;
 
         if (this.riptideTicks > 0) {
             this.riptideTicks -= tickDiff;
@@ -2934,10 +4082,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             if (this.needSendRotation) {
                 //1.7.0-
                 this.addMovement(this.x, this.y, this.z, this.yaw, this.pitch, this.headYaw,
-                        this.getViewers().values()
-                                .stream()
-                                .filter(p -> p.protocol < ProtocolInfo.v1_7_0)
-                                .collect(Collectors.toList()));
+                        this.legacyMovementViewers());
                 //1.7.0+
                 this.broadcastMovement();
                 this.needSendRotation = false;
@@ -3007,8 +4152,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     }
 
                     // Wiki: 使用鞘翅滑翔时在垂直高度下降率低于每刻 0.5 格的情况下，摔落高度被重置为 1 格。
-                    // Wiki: 玩家在较小的角度和足够低的速度上着陆不会受到坠落伤害。着陆时临界伤害角度为50°，伤害值等同于玩家从滑行的最高点直接摔落到着陆点受到的伤害。
-                    if (this.isSwimming() || this.isGliding() && Math.abs(this.speed.y) < 0.5 && this.getPitch() <= 40) {
+                    if (this.isSwimming() || this.isGliding() && isSafeElytraLanding(this.speed.y)) {
                         this.resetFallDistance();
                     } else if (this.isGliding()) {
                         this.resetInAirTicks();
@@ -3021,24 +4165,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     this.foodData.update(tickDiff);
                 }
 
-                //鞘翅检查和耐久计算
-                if (this.isGliding()) {
-                    PlayerInventory playerInventory = this.getInventory();
-                    if (playerInventory != null) {
-                        Item chestplate = playerInventory.getChestplateFast();
-                        if ((chestplate == null || chestplate.getId() != ItemID.ELYTRA)) {
-                            this.setGliding(false);
-                        } else if (!chestplate.isUnbreakable() && ((this.gamemode & 0x01) == 0 && this.age % (20 * (chestplate.getEnchantmentLevel(Enchantment.ID_DURABILITY) + 1)) == 0)) {
-                            int newDamage = chestplate.getDamage() + 1;
-                            if (newDamage < chestplate.getMaxDurability()) {
-                                chestplate.setDamage(newDamage);
-                                playerInventory.setChestplate(chestplate);
-                            } else {
-                                this.setGliding(false);
-                            }
-                        }
-                    }
-                }
+                this.updateElytraDurability();
             }
         }
 
@@ -3071,6 +4198,47 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         this.removeExpiredShapes();
 
         return true;
+    }
+
+    static boolean isSafeElytraLanding(double verticalSpeed) {
+        return verticalSpeed < 0.5;
+    }
+
+    static boolean isUsableElytra(Item item) {
+        return item != null && item.getId() == ItemID.ELYTRA && item.getDamage() < item.getMaxDurability() - 1;
+    }
+
+    void updateElytraDurability() {
+        if (!this.isGliding()) {
+            return;
+        }
+
+        PlayerInventory playerInventory = this.getInventory();
+        if (playerInventory == null) {
+            return;
+        }
+
+        Item chestplate = playerInventory.getChestplateFast();
+        if (!isUsableElytra(chestplate)) {
+            this.setGliding(false);
+            return;
+        }
+
+        if (chestplate.isUnbreakable() || (this.gamemode & 0x01) != 0 || this.age % 20 != 0) {
+            return;
+        }
+
+        int unbreakingLevel = chestplate.getEnchantmentLevel(Enchantment.ID_DURABILITY);
+        if (unbreakingLevel > 0 && ThreadLocalRandom.current().nextInt(unbreakingLevel + 1) != 0) {
+            return;
+        }
+
+        int newDamage = chestplate.getDamage() + 1;
+        chestplate.setDamage(newDamage);
+        playerInventory.setChestplate(chestplate);
+        if (newDamage >= chestplate.getMaxDurability() - 1) {
+            this.setGliding(false);
+        }
     }
 
     private void updateBlockingFlag() {
@@ -3113,10 +4281,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 hasUpdated = true;
             }
 
-            // Server-side auto-completion for consumable items
-            if (processAutoCompletion()) {
-                hasUpdated = true;
-            }
+            hasUpdated |= this.spearCharge == null ? this.processAutoCompletion() : this.tickSpearCharge();
         } else {
             if (noShieldTicks > 0) {
                 noShieldTicks -= tickDiff;
@@ -3130,30 +4295,299 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         return super.entityBaseTick(tickDiff) || hasUpdated;
     }
 
+    @Override
+    protected void onFreezingStateUpdated(int previousFreezingTicks) {
+        // 碰撞检查可能提前返回，仍须在此清理残留减速。
+        // Collision checks may return early; clear stale slowdown here.
+        if (!this.isAlive() || this.isSpectator() || this.getFreezingTicks() <= 0) {
+            this.removeMovementSpeedModifier(EntityMovementSpeedModifier.FREEZING);
+            return;
+        }
+
+        if (this.isInPowderSnow()) {
+            EntityFreezeEvent event = new EntityFreezeEvent(this);
+            this.server.getPluginManager().callEvent(event);
+            if (event.isCancelled()) {
+                this.removeMovementSpeedModifier(EntityMovementSpeedModifier.FREEZING);
+                return;
+            }
+            if (previousFreezingTicks <= 0 && this.getFreezingTicks() > 0 && this.canFreeze()) {
+                this.setSprinting(false);
+            }
+        }
+
+        if (this.getFreezingTicks() <= 0) {
+            this.removeMovementSpeedModifier(EntityMovementSpeedModifier.FREEZING);
+            return;
+        }
+        this.addMovementSpeedModifier(EntityMovementSpeedModifier.of(EntityMovementSpeedModifier.FREEZING,
+                this.getFreezingTicks() * (float) -3.58e-4, EntityMovementSpeedModifier.Operation.ADD));
+    }
+
+    boolean tryAcceptClickAir() {
+        long currentClickAirTime = System.currentTimeMillis();
+        if (!this.server.doNotLimitInteractions && currentClickAirTime - this.lastClickAirTime < 100) {
+            return false;
+        }
+        this.lastClickAirTime = currentClickAirTime;
+        return true;
+    }
+
+    private boolean tickSpearCharge() {
+        SpearCharge charge = this.spearCharge;
+        long revision = this.inventory.getHeldItemRevision();
+        if (revision != charge.heldItemRevision || this.level != charge.level || this.gamemode != charge.gamemode
+                || !this.isAlive() || !(this.inventory.getItemInHandFast() instanceof ItemSpear)) {
+            this.setUsingItem(false);
+            return true;
+        }
+        ItemSpear spear = (ItemSpear) this.inventory.getItemInHand();
+        var result = spear.onChargeTick(this, this.server.getTick() - this.startAction, charge.lastContactTicks);
+        if (result == ItemSpear.ChargeTickResult.NO_HIT) {
+            return false;
+        }
+
+        long updatedRevision = this.inventory.getHeldItemRevision();
+        if (this.spearCharge == charge && updatedRevision != revision) {
+            // 只允许本次命中的耐久回写延续冲锋。
+            // Only this hit's durability update may carry the charge forward.
+            if (result == ItemSpear.ChargeTickResult.DURABILITY_UPDATED && updatedRevision == revision + 1
+                    && spear.equalsExact(this.inventory.getItemInHandFast())) {
+                charge.heldItemRevision = updatedRevision;
+            } else {
+                this.setUsingItem(false);
+            }
+        }
+        return true;
+    }
+
+    private static final class SpearCharge {
+        private final Long2IntMap lastContactTicks = new Long2IntOpenHashMap();
+        private final Level level;
+        private final int gamemode;
+        private long heldItemRevision;
+
+        private SpearCharge(long heldItemRevision, Level level, int gamemode) {
+            this.heldItemRevision = heldItemRevision;
+            this.level = level;
+            this.gamemode = gamemode;
+        }
+    }
+
+    private record SpearPress(long heldItemRevision, boolean allowed) {
+    }
+
+    // Only items implementing the two-click callback can finish without a use duration.
+    private static final ClassValue<Boolean> HAS_USE_CALLBACK = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            try {
+                return type.getMethod("onUse", Player.class, int.class).getDeclaringClass() != Item.class;
+            } catch (ReflectiveOperationException | SecurityException | LinkageError failure) {
+                return false;
+            }
+        }
+    };
+
+    private void handleUseItemPress(Item held, UseItemData use, long revision) {
+        if (!this.spawned || !this.isAlive() || this.isSpectator() || use.hand != 0) {
+            return;
+        }
+        if (revision != this.inventory.getHeldItemRevision() || use.hotbarSlot != this.inventory.getHeldItemIndex()
+                || use.itemInHand == null || !held.equalsFast(use.itemInHand)) {
+            this.needSendHeldItem = true;
+            return;
+        }
+        if (use.hasTriggerType && (use.triggerType < UseItemData.TRIGGER_UNKNOWN
+                || use.triggerType > UseItemData.TRIGGER_SIMULATION_TICK)) {
+            return;
+        }
+        boolean continuation = use.hasTriggerType && use.triggerType == UseItemData.TRIGGER_SIMULATION_TICK;
+        if (held instanceof ItemSpear spear) {
+            if (continuation) {
+                if (this.spearPress != null && this.spearPress.heldItemRevision() == revision && this.spearPress.allowed()) {
+                    this.tryStartUsingHeldItem(spear, use.face, revision);
+                }
+            } else if (!this.isUsingItem()) {
+                this.acceptSpearPress(spear, use.face, revision);
+            }
+        } else if (this.isUsingItem()) {
+            // Both triggers dispatch an interaction without restarting the hold timer.
+            if (this.clickHeldItem(held, use.face, revision, null)) {
+                this.completeItemUse(held, !continuation);
+            }
+        } else {
+            this.tryStartUsingHeldItem(held, use.face, revision);
+        }
+    }
+
+    private void sendIdleItemUse(long frame) {
+        // setUsingItem(false) sends nothing when the server is already idle. Correct only the owner.
+        SetEntityDataPacket packet = new SetEntityDataPacket();
+        packet.eid = this.getId();
+        packet.frame = frame;
+        packet.metadata = new EntityMetadata().put(this.getDataProperty(DATA_FLAGS));
+        packet.syncedProperties = this.propertySyncData();
+        this.dataPacket(packet);
+    }
+
+    // ViaProxy may send only the start flag. On Bedrock a flag can confirm a pending
+    // spear press, but cannot create a new press after release or a hotbar change.
+    boolean tryStartUsingHeldItem(Item item) {
+        if (!this.isJavaClient() && (!(item instanceof ItemSpear) || this.spearPress == null
+                || !this.spearPress.allowed() || this.spearPress.heldItemRevision() != this.inventory.getHeldItemRevision())) {
+            return false;
+        }
+        return this.tryStartUsingHeldItem(item, this.getDirection(), this.inventory.getHeldItemRevision());
+    }
+
+    private boolean tryStartUsingHeldItem(Item item, BlockFace face, long heldRevision) {
+        if (item instanceof ItemCrossbow crossbow) {
+            return this.crossbowInput().start(crossbow);
+        }
+        SpearPress press = null;
+        if (item instanceof ItemSpear spear) {
+            if (this.isSpectator() || !spear.isSupportedOn(this.gameVersion)
+                    || spear.getDamage() >= spear.getMaxDurability()) {
+                return false;
+            }
+            if (this.spearPress != null && this.spearPress.heldItemRevision() == heldRevision) {
+                press = this.spearPress;
+            }
+        }
+        if (!UsingItemReceive.shouldStartUsing(
+                this.spawned && this.isAlive(),
+                this.isSpectator() && this.server.useClientSpectator,
+                this.isUsingItem(),
+                UsingItemReceive.isHoldToUseItem(item))) {
+            return false;
+        }
+        if (!this.clickHeldItem(item, face, heldRevision, press)) {
+            return false;
+        }
+        this.setUsingItem(true);
+        return true;
+    }
+
+    private boolean clickHeldItem(Item item, BlockFace face, long heldRevision, SpearPress press) {
+        long generation = this.itemUseGeneration;
+        Vector3 direction = this.getDirectionVector();
+        boolean allowed = press != null ? press.allowed() : this.allowRightClickAir(item, direction, face);
+        if (!allowed || generation != this.itemUseGeneration || heldRevision != this.inventory.getHeldItemRevision()) {
+            this.needSendHeldItem = true;
+            return false;
+        }
+        if (press != null) {
+            this.spearPress = null;
+        }
+        if (!item.onClickAir(this, direction) || !item.canRelease()
+                || generation != this.itemUseGeneration || heldRevision != this.inventory.getHeldItemRevision()) {
+            return false;
+        }
+        if ((this.isSurvival() || this.isAdventure()) && !item.equalsExact(this.inventory.getItemInHandFast())) {
+            // Inventory listeners can replace the requested stack or interrupt the press.
+            if (!this.inventory.setItemInHandIfUnchanged(item, heldRevision)
+                    || generation != this.itemUseGeneration || this.inventory.getHeldItemRevision() != heldRevision + 1) {
+                return false;
+            }
+            Item stored = this.inventory.getItemInHand();
+            if (!item.equalsExact(stored) || !UsingItemReceive.isHoldToUseItem(stored)) {
+                return false;
+            }
+        }
+        return generation == this.itemUseGeneration && this.isConnected() && this.spawned && this.isAlive();
+    }
+
+    private boolean allowRightClickAir(Item item, Vector3 direction, BlockFace face) {
+        PlayerInteractEvent event = new PlayerInteractEvent(this, item, direction, face, Action.RIGHT_CLICK_AIR);
+        if (this.isSpectator()) {
+            event.setCancelled();
+        }
+        this.server.getPluginManager().callEvent(event);
+        return !event.isCancelled();
+    }
+
+    private void acceptSpearPress(ItemSpear spear, BlockFace face, long revision) {
+        if (!spear.isSupportedOn(this.gameVersion) || (this.spearPress != null
+                && this.spearPress.heldItemRevision() == revision && this.spearPress.allowed())) {
+            return;
+        }
+        long generation = this.itemUseGeneration;
+        boolean allowed = this.allowRightClickAir(spear, this.getDirectionVector(), face);
+        if (!allowed) {
+            this.needSendHeldItem = true;
+        }
+        if (generation == this.itemUseGeneration && this.inventory.getHeldItemRevision() == revision) {
+            this.spearPress = new SpearPress(revision, allowed);
+        }
+    }
+
+    private CrossbowInput crossbowInput() {
+        if (this.crossbowInput == null) {
+            this.crossbowInput = new CrossbowInput(this);
+        }
+        return this.crossbowInput;
+    }
+
+    @ApiStatus.Internal
+    public long getCrossbowInputGeneration() {
+        return this.crossbowInput == null ? 0 : this.crossbowInput.generation();
+    }
+
+    @ApiStatus.Internal
+    public void resetCrossbowInputState() {
+        if (this.crossbowInput != null) {
+            if (this.crossbowInput.isCharging()) this.setUsingItem(false);
+            else this.crossbowInput.reset();
+        }
+    }
+
+    private void resetTransientItemUse() {
+        if ((this.inventory != null && this.startAction >= 0) || this.spearPress != null || this.spearCharge != null) {
+            this.setUsingItem(false);
+        } else {
+            // A world switch can interrupt a callback before the use flag has been set.
+            this.itemUseGeneration++;
+            this.resetCrossbowInputState();
+        }
+    }
+
     /**
      * Processes server-side auto-completion for consumable items.
      *
      * @return true if auto-completion was triggered
      */
     boolean processAutoCompletion() {
-        Item heldItem = this.inventory.getItemInHand();
-        int useDuration = heldItem.getUseDuration();
-        if (useDuration > 0 && heldItem.canRelease()) {
-            int ticksUsed = this.server.getTick() - this.startAction;
-            if (ticksUsed >= useDuration) {
-                if (this.isSurvival() || this.isAdventure()) {
-                    if (heldItem.getId() == 0 || this.inventory.getItemInHandFast().getId() == heldItem.getId()) {
-                        this.inventory.setItemInHand(heldItem);
-                    }
-                }
-                this.setUsingItem(false);
-                if (!heldItem.onUse(this, ticksUsed)) {
-                    this.inventory.sendContents(this);
-                }
-                return true;
+        return this.completeItemUse(this.inventory.getItemInHand(), false);
+    }
+
+    private boolean completeItemUse(Item heldItem, boolean clicked) {
+        int duration = heldItem.getUseDuration();
+        if (duration < 0 || (duration == 0 && !clicked) || !heldItem.canRelease()) {
+            return false;
+        }
+        int ticksUsed = this.server.getTick() - this.startAction;
+        if (duration == 0) {
+            // Preserve MOT's two-click finish only for items that implement it.
+            if (UsingItemReceive.shouldIgnoreDuplicateClickAirStart(true, true, ticksUsed)
+                    || !HAS_USE_CALLBACK.get(heldItem.getClass())) {
+                return false;
+            }
+        } else {
+            // Match the two-tick finish tolerance in these items' onUse, never on passive ticks.
+            if (clicked && (heldItem instanceof ItemPotion || heldItem instanceof ItemOminousBottle
+                    || heldItem instanceof ItemBucket)) {
+                duration -= 2;
+            }
+            if (ticksUsed < duration) {
+                return false;
             }
         }
-        return false;
+        this.setUsingItem(false);
+        if (!heldItem.onUse(this, ticksUsed)) {
+            this.inventory.sendContents(this);
+        }
+        return true;
     }
 
     public void checkInteractNearby() {
@@ -3217,6 +4651,8 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     }
 
     public void checkNetwork() {
+        this.drainChunkRetries();
+
         if (this.protocol < ProtocolInfo.v1_16_100 && !this.isOnline()) {
             return;
         }
@@ -3229,8 +4665,8 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         nowLevel.providerLock.readLock().lock();
 
         try {
-            int curChunkX = (int) this.x >> 4;
-            int curChunkZ = (int) this.z >> 4;
+            int curChunkX = this.getChunkX();
+            int curChunkZ = this.getChunkZ();
             // 跨区块或转向>45° 立即重排(等价 PNX),不等 nextChunkOrderRun
             // Reorder on cross-chunk or turn>45° (cf. PNX), not waiting for nextChunkOrderRun
             boolean crossedChunk = curChunkX != this.lastOrderChunkX || curChunkZ != this.lastOrderChunkZ;
@@ -3241,11 +4677,59 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 this.orderChunks();
             }
 
+            if (this.blobCacheState != null) {
+                int expired = this.blobCacheState.closeExpired(this.server.getTick(), BLOB_TRANSACTION_TIMEOUT_TICKS);
+                if (expired > 0) {
+                    log.debug("{}({}): force-closed {} expired client cache transactions/tracked blobs", this.getName(), this.getId(), expired);
+                }
+            }
+
+            // miss 补发先排空：兑现的是已发出的哈希引用，子区块队列可多等一 tick；
+            // 随后子区块：先发送异步已完成的应答（预算/字节账本内），再按 in-flight 余量提交延期请求
+            // / Miss backlog drains first: it fulfills already-sent hash references,
+            // while the sub-chunk queue can wait another tick; then sub-chunks: async
+            // completions are sent first (within the entry/byte ledgers), then deferred
+            // requests are submitted with the remaining in-flight credit
+            ClientCacheBlobStatusProcessor.drainDeferredMissResponses(this.playerHandle);
+
+            if (this.chunkTransfer != null) this.chunkTransfer.tick();
+            SubChunkRequestProcessor.tickRequests(this.playerHandle);
+
             if (!this.loadQueue.isEmpty() || !this.spawned) {
                 this.sendNextChunk();
             }
+            if (this.teleportPosition != null && this.spawned && this.level == nowLevel
+                    && (this.awaitingWorldLanding || nowLevel.tickRateCounter > 1)) {
+                nowLevel.sendPendingLandingChunk(this);
+            }
+            // 先发落脚列，防止客户端在旧地形上预测移动。未生成的列不能阻塞传送。
+            // Send the landing column before movement prediction starts, without waiting for ungenerated terrain.
+            if (this.pendingWorldPosition != null && this.level == nowLevel) {
+                MovePlayerPacket position = this.pendingWorldPosition;
+                this.pendingWorldPosition = null;
+                this.networkSession.sendPacket(position);
+                // 网易端对同维度切图也会确认传送。此前的旧坐标若触发重置，修正包会在落地后再次抬高玩家。
+                // NetEase acknowledges same-dimension transfers. Resets for stale input can bounce the player after landing.
+                if (position.mode == MovePlayerPacket.MODE_TELEPORT) this.lastTeleportTick = this.server.getTick();
+            }
         } finally {
             nowLevel.providerLock.readLock().unlock();
+        }
+        if (this.level == nowLevel) this.finishViewDelivery();
+    }
+
+    @OnlyNetEase
+    void finishViewDelivery() {
+        if (!this.connected) return;
+        if (this.sendingViewChunks && this.spawned && this.resumeWorldViewTick == 0
+                && this.loadQueue.isEmpty() && !this.usedChunks.containsValue(Boolean.FALSE)
+                && (this.chunkTransfer == null || !this.chunkTransfer.hasPendingRefreshes())) {
+            this.sendingViewChunks = false;
+        }
+        if (this.joinRecipeDeadline != null && (!this.sendingViewChunks
+                || this.server.getTick() - this.joinRecipeDeadline >= 0)) {
+            this.joinRecipeDeadline = null;
+            this.server.sendRecipeList(this);
         }
     }
 
@@ -3263,12 +4747,56 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     }
 
     private boolean canInteractEntity(Vector3 pos, double maxDistance) {
-        if (this.distanceSquared(pos) > Math.pow(maxDistance, 2)) {
+        double pointX = pos.x;
+        double pointZ = pos.z;
+        double distanceSquared;
+        if (pos instanceof Entity entity && !(entity instanceof Player) && entity.boundingBox != null) {
+            // A big body puts its visible head and tail far away from the centre point: the
+            // bounding box can extend well beyond the entity position. Measured from the
+            // centre, a hit on the head was farther than the
+            // reach even though the sword touched the model, and the facing check refused a
+            // player who faced the head while the centre was behind his back. The hit is
+            // measured to the nearest point of the bounding box instead; a player standing
+            // inside the body is at distance zero. Players keep the centre measurement so the
+            // PvP reach does not change by a single block.
+            AxisAlignedBB box = entity.boundingBox;
+            double eyeY = this.y + this.getEyeHeight();
+            double nearestX = NukkitMath.clamp(this.x, box.getMinX(), box.getMaxX());
+            double nearestY = NukkitMath.clamp(eyeY, box.getMinY(), box.getMaxY());
+            double nearestZ = NukkitMath.clamp(this.z, box.getMinZ(), box.getMaxZ());
+            double dx = nearestX - this.x;
+            double dy = nearestY - eyeY;
+            double dz = nearestZ - this.z;
+            distanceSquared = dx * dx + dy * dy + dz * dz;
+            pointX = nearestX;
+            pointZ = nearestZ;
+            if (distanceSquared > maxDistance * maxDistance) {
+                return false;
+            }
+            // A big body overlaps terrain and encloses players standing next to it, so the
+            // client reports a hit while the crosshair rests on a wall.
+            // The swing has to reach the body without crossing a block; see MeleeLineOfSight.
+            Vector3 look = this.getDirectionVector();
+            Level level = this.level;
+            if (!MeleeLineOfSight.clear(this.x, eyeY, this.z, look.x, look.y, look.z, box, maxDistance,
+                    (bx, by, bz) -> {
+                        Block block = level.getBlock(bx, by, bz, false);
+                        if (block == null || block.getId() == BlockID.AIR || block.canPassThrough()) {
+                            return null;
+                        }
+                        return block.getBoundingBox();
+                    })) {
+                return false;
+            }
+        } else {
+            distanceSquared = this.distanceSquared(pos);
+        }
+        if (distanceSquared > maxDistance * maxDistance) {
             return false;
         }
 
         Vector2 dV = this.getDirectionPlane();
-        return (dV.dot(new Vector2(pos.x, pos.z)) - dV.dot(new Vector2(this.x, this.z))) >= -0.87;
+        return (dV.dot(new Vector2(pointX, pointZ)) - dV.dot(new Vector2(this.x, this.z))) >= -0.87;
     }
 
     protected void processLogin() {
@@ -3288,10 +4816,24 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         for (Player p : new ArrayList<>(this.server.playerList.values())) {
             if (p != this && p.username != null) {
                 if (p.username.equalsIgnoreCase(this.username)) {
+                    if (this.server.isDuplicateLoginKeepingExistingSession()) {
+                        // The session that is already in the world stays and the newcomer is the one
+                        // that is refused: closing the older session hands the world to whoever knocks
+                        // last, so a player carrying loot loses it to a stranger reusing the nickname.
+                        // A stale session still times out by itself.
+                        this.close("", "disconnectionScreen.loggedinOtherLocation");
+                        return;
+                    }
                     p.close("", "disconnectionScreen.loggedinOtherLocation");
                     break;
                 }
                 if (this.getUniqueId().equals(p.getUniqueId())) {
+                    if (this.server.isDuplicateLoginKeepingExistingSession()) {
+                        this.server.getLogger().warning("Refused the login of " + this.username + ": "
+                                + p.getName() + " is already playing under identity " + this.getUniqueId());
+                        this.close("", "disconnectionScreen.loggedinOtherLocation");
+                        return;
+                    }
                     this.server.getLogger().warning("Evicting " + p.getName() + " as a duplicate login of "
                             + this.username + ": both resolved to identity " + this.getUniqueId());
                     p.close("", "disconnectionScreen.loggedinOtherLocation");
@@ -3518,6 +5060,15 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             return;
         }
 
+        Position loginPosition = compatibleSpawn(this);
+        if (loginPosition == null) {
+            return;
+        }
+        if (loginPosition != this) {
+            this.setPosition(loginPosition);
+            this.forceMovement = this.teleportPosition = this.getLocation();
+        }
+
         if (this.protocol < ProtocolInfo.v1_2_0) {
             this.completeLegacyLoginSequence();
             return;
@@ -3530,8 +5081,12 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             }
         }
 
+        if (this.protocol >= ProtocolInfo.v1_21_120) {
+            this.forceDataPacket(JigsawStructureDataPacket.getCachedPacket(), null);
+        }
+
         if (this.protocol >= ProtocolInfo.v1_26_20_26) {
-            this.forceDataPacket(new VoxelShapesPacket(), null);
+            this.forceDataPacket(VoxelShapesPacket.getCachedPacket(this.protocol), null);
         }
 
         StartGamePacket startGamePacket = new StartGamePacket();
@@ -3546,9 +5101,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         startGamePacket.dimension = (byte) (this.level.getDimension() & 0xff);
         startGamePacket.worldGamemode = this.getClientFriendlyGamemode(this.gamemode);
         startGamePacket.difficulty = this.server.getDifficulty();
-        startGamePacket.spawnX = (int) this.x;
-        startGamePacket.spawnY = (int) this.y;
-        startGamePacket.spawnZ = (int) this.z;
+        startGamePacket.spawnX = this.getFloorX();
+        startGamePacket.spawnY = this.getFloorY();
+        startGamePacket.spawnZ = this.getFloorZ();
         startGamePacket.commandsEnabled = this.enableClientCommand;
         startGamePacket.experiments.addAll(this.getExperiments());
         startGamePacket.gameRules = this.getLevel().getGameRules();
@@ -3574,7 +5129,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 TextFormat.AQUA + this.username + TextFormat.WHITE,
                 this.getAddress(),
                 String.valueOf(this.getPort()),
-                this.protocol + " (" + this.gameVersion.toString() + ")"));
+                this.protocol + " (" + this.gameVersion.toString() + ", " + this.getTransportName() + ")"));
 
         this.setDataFlag(DATA_FLAGS, DATA_FLAG_CAN_CLIMB, true, false);
         this.setDataFlag(DATA_FLAGS, DATA_FLAG_CAN_SHOW_NAMETAG, true, false);
@@ -3613,6 +5168,17 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                     }
                                 }
                             }
+                            for (RuntimeItemMapping.RuntimeEntry paletteEntry : RuntimeItems.getMapping(this.gameVersion).getItemPaletteEntries()) {
+                                if (paletteEntry.isCustomItem() && Item.getCustomItemDefinition(paletteEntry.getIdentifier()) == null) {
+                                    entries.add(new ItemComponentPacket.ItemDefinition(
+                                            paletteEntry.getIdentifier(),
+                                            paletteEntry.getRuntimeId(),
+                                            false,
+                                            2, // ItemVersion.NONE: 方块物品形态 / block item form
+                                            null
+                                    ));
+                                }
+                            }
                             itemComponentPacket.setEntries(entries);
                         } else {
                             if (!Item.getCustomItemDefinition().isEmpty()) {
@@ -3646,7 +5212,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             }
 
             if (this.protocol >= ProtocolInfo.v1_16_100) {
-                this.sendSpawnPos((int) this.x, (int) this.y, (int) this.z, this.level.getDimension());
+                this.sendSpawnPos(this);
             }
             this.getLevel().sendTime(this);
 
@@ -3743,9 +5309,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         startGamePacket.dimension = (byte) (this.level.getDimension() & 0xff);
         startGamePacket.worldGamemode = this.getClientFriendlyGamemode(this.gamemode);
         startGamePacket.difficulty = this.server.getDifficulty();
-        startGamePacket.spawnX = (int) spawnPosition.x;
-        startGamePacket.spawnY = (int) spawnPosition.y;
-        startGamePacket.spawnZ = (int) spawnPosition.z;
+        startGamePacket.spawnX = spawnPosition.getFloorX();
+        startGamePacket.spawnY = spawnPosition.getFloorY();
+        startGamePacket.spawnZ = spawnPosition.getFloorZ();
         startGamePacket.hasAchievementsDisabled = true;
         startGamePacket.dayCycleStopTime = -1;
         startGamePacket.eduMode = false;
@@ -3761,7 +5327,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 TextFormat.AQUA + this.username + TextFormat.WHITE,
                 this.getAddress(),
                 String.valueOf(this.getPort()),
-                this.protocol + " (" + this.gameVersion.toString() + ")"));
+                this.protocol + " (" + this.gameVersion.toString() + ", " + this.getTransportName() + ")"));
 
         this.setDataFlag(DATA_FLAGS, DATA_FLAG_CAN_CLIMB, true, false);
         this.setDataFlag(DATA_FLAGS, DATA_FLAG_CAN_SHOW_NAMETAG, true, false);
@@ -3772,6 +5338,11 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             this.sendAttributes();
             this.inventory.sendCreativeContents();
             this.server.sendFullPlayerListData(this);
+            this.server.sendRecipeList(this);
+
+            if (this.isEnableClientCommand()) {
+                this.sendCommandData();
+            }
 
             if (this.isOp() || this.hasPermission("nukkit.textcolor")) {
                 this.setRemoveFormat(false);
@@ -3783,6 +5354,23 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             this.close("", "Internal Server Error");
             this.server.getLogger().logException(e);
         }
+    }
+
+    private boolean acceptLoginProtocol(LoginPacket login) {
+        // 不支持的协议会跳过用户名解码，断开连接时仍需使用原始协议号。
+        // Unsupported protocols skip username decoding but still need the wire protocol for disconnect.
+        this.protocol = login.getProtocol();
+        GameVersion version = login.getGameVersion();
+        if (version != null && this.gameVersion != version) {
+            this.gameVersion = version;
+            this.syncGameVersion(version);
+        }
+        if (version == null || !ProtocolInfo.SUPPORTED_PROTOCOLS.contains(this.protocol)) {
+            this.close("", "You are running unsupported Minecraft version");
+            this.server.getLogger().debug("Disconnected with unsupported protocol " + this.protocol);
+            return false;
+        }
+        return true;
     }
 
     public void handleDataPacket(DataPacket packet) {
@@ -3833,8 +5421,14 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             return;
         }
 
-        if (DataPacketManager.canProcess(packet.protocol, packet.getClass())) {
+        if (DataPacketManager.canProcess(packet.gameVersion, packet.getClass())) {
             DataPacketManager.processPacket(this.playerHandle, packet);
+            return;
+        }
+
+        // The remaining switch only accepts unsigned-byte legacy packet IDs.
+        // Modern packets without a processor intentionally have no legacy pid().
+        if (pid > 0xff) {
             return;
         }
 
@@ -3857,11 +5451,8 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 this.syncLoginPhase(SessionLoginPhase.LOGIN_RECEIVED);
 
                 LoginPacket loginPacket = (LoginPacket) packet;
-
-                this.protocol = loginPacket.getProtocol();
-                if (this.gameVersion != loginPacket.getGameVersion()) {
-                    this.gameVersion = loginPacket.getGameVersion();
-                    this.syncGameVersion(this.gameVersion);
+                if (!this.acceptLoginProtocol(loginPacket)) {
+                    break;
                 }
 
                 this.confirmProtocol = true;
@@ -3900,12 +5491,6 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     break;
                 }
 
-                if (!ProtocolInfo.SUPPORTED_PROTOCOLS.contains(this.protocol)) {
-                    this.close("", "You are running unsupported Minecraft version");
-                    this.server.getLogger().debug(this.unverifiedUsername + " disconnected with protocol (Reason:SupportedProtocols) " + this.gameVersion);
-                    break;
-                }
-
                 if (this.protocol < server.minimumProtocol) {
                     this.close("", "Multiversion support for this Minecraft version is disabled");
                     this.server.getLogger().debug(this.unverifiedUsername + " disconnected with protocol (Reason:minimumProtocol) " + this.gameVersion);
@@ -3925,130 +5510,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     return;
                 }
 
-                try {
-                    this.loginChainData = ClientChainData.read(loginPacket);
-                } catch (ClientChainData.TooBigSkinException ex) {
-                    this.close("", "disconnectionScreen.invalidSkin");
-                    return;
-                } catch (IllegalArgumentException | IllegalStateException ex) {
-                    this.server.getLogger().debug("Rejected malformed login chain from "
-                            + this.getAddress() + ": " + ex.getMessage(), ex);
-                    this.close("", "disconnectionScreen.invalidName");
-                    return;
-                }
-
-                if (!loginChainData.isXboxAuthed() && server.xboxAuth) {
-                    this.close("", "disconnectionScreen.notAuthenticated");
-                    if (server.banXBAuthFailed) {
-                        this.server.getNetwork().blockAddress(this.socketAddress.getAddress(), 5);
-                        this.server.getLogger().notice("Blocked " + getAddress() + " for 5 seconds due to failed Xbox auth");
-                    }
-                    break;
-                }
-
-                if (this.server.isWaterdogCapable() && loginChainData.getWaterdogIP() != null) {
-                    this.socketAddress = new InetSocketAddress(this.loginChainData.getWaterdogIP(), this.getRawPort());
-                }
-
-                this.version = loginChainData.getGameVersion();
-
-                // Use verified identity data from ClientChainData (signature-validated) as the source of truth
-                String verifiedName = TextFormat.clean(loginChainData.getUsername());
-                if (this.server.spaceMode == 2 && protocol >= ProtocolInfo.v1_16_0) {
-                    verifiedName = verifiedName != null ? verifiedName.replace(" ", "_") : null;
-                }
-                if (this.isJavaClient() && !server.viaProxyUsernamePrefix.isBlank()) {
-                    verifiedName = server.viaProxyUsernamePrefix + verifiedName;
-                }
-
-                this.username = verifiedName;
-                this.unverifiedUsername = null;
-                this.displayName = this.username;
-                this.iusername = Optional.ofNullable(this.username).map(s -> s.toLowerCase(Locale.ROOT)).orElse(null);
-                this.setDataProperty(new StringEntityData(DATA_NAMETAG, this.username), false);
-
-                this.server.getLogger().debug("Name: " + this.username + " Protocol: " + this.protocol + " Version: " + this.version);
-
-                this.randomClientId = loginChainData.getClientId();
-                this.minecraftId = loginChainData.getMinecraftId();
-
-                boolean valid = true;
-                String rawVerifiedName = loginChainData.getUsername();
-                int len = rawVerifiedName == null ? 0 : rawVerifiedName.length();
-                if (((len > 16 || len < 3) && !gameVersion.isNetEase())
-                        || rawVerifiedName == null || rawVerifiedName.trim().isEmpty()
-                        || verifiedName == null || verifiedName.isBlank()) {
-                    valid = false;
-                }
-
-                if (valid && !gameVersion.isNetEase()) {
-                    for (int i = 0; i < len; i++) {
-                        char c = rawVerifiedName.charAt(i);
-                        if ((c >= 'a' && c <= 'z') ||
-                                (c >= 'A' && c <= 'Z') ||
-                                (c >= '0' && c <= '9') ||
-                                c == '_' || c == ' '
-                        ) {
-                            continue;
-                        }
-
-                        valid = false;
-                        break;
-                    }
-                }
-
-                if (!valid || Objects.equals(this.iusername, "rcon") || Objects.equals(this.iusername, "console")) {
-                    this.close("", "disconnectionScreen.invalidName");
-                    break;
-                }
-
-                // 身份派生须在校验之后：名字清理后为空的登录已在上面被拒绝，派生异常才不会逃逸
-                // Identity derivation must follow validation: names that clean to empty were
-                // rejected above, so the derivation cannot throw past this point
-                this.uuid = loginChainData.getClientUUID(verifiedName);
-                this.rawUUID = Binary.writeUUID(this.uuid);
-
-                if (!loginPacket.skin.isValid(this.protocol)) {
-                    this.close("", "disconnectionScreen.invalidSkin");
-                    break;
-                }
-                Skin skin = loginPacket.skin;
-                this.setSkin(skin.isPersona() && !this.getServer().personaSkins ? Skin.NO_PERSONA_SKIN : skin);
-
-                PlayerPreLoginEvent playerPreLoginEvent;
-                this.server.getPluginManager().callEvent(playerPreLoginEvent = new PlayerPreLoginEvent(this, "Plugin reason"));
-                if (playerPreLoginEvent.isCancelled()) {
-                    this.close("", playerPreLoginEvent.getKickMessage());
-                    break;
-                }
-
-                if (this.isEnableNetworkEncryption()) {
-                    this.server.getScheduler().scheduleAsyncTask(InternalPlugin.INSTANCE, new PrepareEncryptionTask(this) {
-                        @Override
-                        public void onCompletion(Server server) {
-                            if (!Player.this.isConnected()) {
-                                return;
-                            }
-
-                            if (this.getHandshakeJwt() == null || this.getEncryptionKey() == null || this.getEncryptionCipher() == null || this.getDecryptionCipher() == null) {
-                                Player.this.close("", "Network Encryption error");
-                                return;
-                            }
-
-                            ServerToClientHandshakePacket pk = new ServerToClientHandshakePacket();
-                            pk.setJwt(this.getHandshakeJwt());
-                            Player.this.syncLoginPhase(SessionLoginPhase.ENCRYPTION_REQUEST_SENT);
-                            Player.this.forceDataPacket(pk, () -> {
-                                Player.this.syncAwaitingEncryptionHandshake(true);
-                                Player.this.syncLoginPhase(SessionLoginPhase.AWAITING_ENCRYPTION_RESPONSE);
-                                Player.this.getNetworkSession().beginLegacyInboundEncryptionGraceWindow();
-                                Player.this.getNetworkSession().setEncryption(this.getEncryptionKey(), this.getEncryptionCipher(), this.getDecryptionCipher());
-                            }, ImmediatePacketMode.DIRECT_WRITE);
-                        }
-                    });
-                } else {
-                    this.processPreLogin();
-                }
+                beginLoginVerification(loginPacket, LoginChainVerifier.shared());
                 break;
             case ProtocolInfo.RESOURCE_PACK_CLIENT_RESPONSE_PACKET:
                 ResourcePackClientResponsePacket responsePacket = (ResourcePackClientResponsePacket) packet;
@@ -4112,7 +5574,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 Vector3 newPos = new Vector3(movePlayerPacket.x, movePlayerPacket.y - this.getBaseOffset(), movePlayerPacket.z);
                 double dis = newPos.distanceSquared(this);
 
-                if (dis == 0 && movePlayerPacket.yaw % 360 == this.yaw && movePlayerPacket.pitch % 360 == this.pitch) {
+                if (this.forceMovement == null && dis == 0 && movePlayerPacket.yaw % 360 == this.yaw && movePlayerPacket.pitch % 360 == this.pitch) {
                     break;
                 }
 
@@ -4162,11 +5624,20 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 this.handleAuthInputItemStackRequest(authPacket);
 
                 if (!this.isMovementServerAuthoritative()) {
+                    this.handleAuthInputHoldToUse(authPacket);
                     return;
                 }
 
-                if (!authPacket.getBlockActionData().isEmpty()) {
-                    for (PlayerBlockActionData action : authPacket.getBlockActionData().values()) {
+                // A creative client can finish several blocks in one input tick. Replaying the
+                // legacy map silently loses all but the last action of each type, leaving blocks
+                // hidden on the client without ever asking the level to break or restore them.
+                // Only map-only packets need the ordering repair; decoded actions have wire order.
+                List<PlayerBlockActionData> blockActions = authPacket.getDecodedBlockActions();
+                if (blockActions.isEmpty()) {
+                    blockActions = orderBlockActions(authPacket.getBlockActionData().values());
+                }
+                if (!blockActions.isEmpty()) {
+                    for (PlayerBlockActionData action : blockActions) {
                         BlockVector3 blockPos = action.getPosition();
                         if (blockPos == null) {
                             continue;
@@ -4181,7 +5652,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                         if (lastBreakPos != null && (lastBreakPos.getX() != blockPos.getX() ||
                                 lastBreakPos.getY() != blockPos.getY() || lastBreakPos.getZ() != blockPos.getZ())) {
                             this.onBlockBreakAbort(lastBreakPos.asVector3(), BlockFace.DOWN);
-                            this.onBlockBreakStart(blockPos.asVector3(), blockFace);
+                            if (!endsBlockDestruction(action.getAction())) {
+                                this.onBlockBreakStart(blockPos.asVector3(), blockFace);
+                            }
                         }
 
                         switch (action.getAction()) {
@@ -4233,21 +5706,16 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     ignoreCoordinateMove = true;
                 } else if (this.riding instanceof EntityBoat boat) {
                     if (this.protocol >= ProtocolInfo.v1_21_130_28) {
-                        double moveVecX = authPacket.getMotion().getX();
-                        double moveVecY = authPacket.getMotion().getY();
-                        moveVecX = NukkitMath.clamp(moveVecX, -1, 1);
-                        moveVecY = NukkitMath.clamp(moveVecY, -1, 1);
                         boolean isMobileAndClassicMovement = authPacket.getInputMode() == InputMode.TOUCH && authPacket.getInteractionModel() == AuthInteractionModel.CLASSIC;
                         if (isMobileAndClassicMovement) {
-                            // Press both left and right to move forward and press 1 to turn the boat.
-                            boolean left = authPacket.getInputData().contains(AuthInputAction.PADDLE_LEFT), right = authPacket.getInputData().contains(AuthInputAction.PADDLE_RIGHT);
-                            if (left && right) {
-                                boat.onPlayerInput(this, 0, 1);
-                            } else {
-                                boat.onPlayerInput(this, left? 1: right? -1: 0, 0);
-                            }
+                            boat.onPlayerInput(this,
+                                    authPacket.getInputData().contains(AuthInputAction.PADDLE_LEFT),
+                                    authPacket.getInputData().contains(AuthInputAction.PADDLE_RIGHT));
                         } else {
-                            boat.onPlayerInput(this, moveVecX, moveVecY);
+                            boat.onPlayerInput(this,
+                                    NukkitMath.clamp(authPacket.getMotion().getX(), -1, 1),
+                                    NukkitMath.clamp(authPacket.getMotion().getY(), -1, 1),
+                                    authPacket.getInputData().contains(AuthInputAction.UP));
                         }
                         ignoreCoordinateMove = true;
                     } else {
@@ -4275,9 +5743,24 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     }
                 }
 
+                // Native Bedrock presses are processed after movement validation below.
+                boolean authStartUsingItem = UsingItemReceive.authInputStartsUsingItem(authPacket) && this.isJavaClient();
+                Item authHeldItem = !authStartUsingItem || this.inventory == null
+                        ? null : this.inventory.getItemInHand();
+                boolean authHoldToUse = UsingItemReceive.isHoldToUseItem(authHeldItem);
+                if (!(authHeldItem instanceof ItemCrossbow) && !(authHeldItem instanceof ItemSpear)
+                        && UsingItemReceive.shouldStartUsingFromAuthInput(
+                        this.spawned && this.isAlive(),
+                        this.isSpectator() && this.server.useClientSpectator,
+                        this.isUsingItem(),
+                        authHoldToUse,
+                        authStartUsingItem)) {
+                    this.tryStartUsingHeldItem(authHeldItem);
+                }
+
                 if (authPacket.getInputData().contains(AuthInputAction.START_SPRINTING)) {
                     PlayerToggleSprintEvent playerToggleSprintEvent = new PlayerToggleSprintEvent(this, true);
-                    if ((this.foodData.getLevel() <= 6 && !this.getAdventureSettings().get(Type.FLYING)) ||
+                    if ((this.foodData.getLevel() <= 6 && this.isFoodEnabled()) ||
                             this.riding != null || this.sleeping != null || this.hasEffect(Effect.BLINDNESS) ||
                             (this.isSneaking() && !authPacket.getInputData().contains(AuthInputAction.STOP_SNEAKING))) {
                         playerToggleSprintEvent.setCancelled(true);
@@ -4287,7 +5770,13 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                         this.needSendData = true;
                     } else {
                         this.setSprinting(true);
-                        this.setUsingItem(false);
+                        // A spear charge (minecraft:kinetic_weapon) is meant to be run with: it only
+                        // strikes above a closing speed, and the spear does not slow the player down.
+                        if (!UsingItemReceive.shouldKeepUsingDespiteStartSprinting(
+                                this.isJavaClient(), authHoldToUse, authStartUsingItem)
+                                && !(this.inventory != null && this.inventory.getItemInHandFast().isSpear())) {
+                            this.setUsingItem(false);
+                        }
                     }
                 }
 
@@ -4332,7 +5821,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 if (authPacket.getInputData().contains(AuthInputAction.START_GLIDING)) {
                     boolean withoutElytra = false;
                     Item chestplate = this.getInventory().getChestplateFast();
-                    if (chestplate == null || chestplate.getId() != ItemID.ELYTRA || chestplate.getDamage() >= chestplate.getMaxDurability()) {
+                    if (!isUsableElytra(chestplate)) {
                         withoutElytra = true;
                     }
                     // A glide request without elytra is refused, never punished: the client asks
@@ -4520,7 +6009,8 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 }
 
                 double distSqrt = clientPosition.distanceSquared(this);
-                if (distSqrt == 0.0 && authPacket.getYaw() % 360 == this.yaw && authPacket.getPitch() % 360 == this.pitch) {
+                if (this.forceMovement == null && distSqrt == 0.0 && authPacket.getYaw() % 360 == this.yaw && authPacket.getPitch() % 360 == this.pitch) {
+                    this.handleAuthInputHoldToUse(authPacket);
                     break;
                 }
 
@@ -4555,6 +6045,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                         this.newPosition = clientPosition;
                     }
                     this.forceMovement = null;
+                    this.handleAuthInputHoldToUse(authPacket);
                 }
 
                 break;
@@ -4652,7 +6143,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                         if (this.isMovementServerAuthoritative() || this.isLockMovementInput()) break;
                         boolean withoutElytra = false;
                         Item chestplate = this.getInventory().getChestplateFast();
-                        if (chestplate == null || chestplate.getId() != ItemID.ELYTRA || chestplate.getDamage() >= chestplate.getMaxDurability()) {
+                        if (!isUsableElytra(chestplate)) {
                             withoutElytra = true;
                         }
                         // Refused, not punished: see ACTION_START_GLIDING above.
@@ -4719,7 +6210,8 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                         }
                         return;
                     case PlayerActionPacket.ACTION_MISSED_SWING:
-                        if (this.isMovementServerAuthoritative() || this.isLockMovementInput() || this.protocol < ProtocolInfo.v1_20_10_21) break;
+                        // AuthInput already handles server-authoritative swings. Ignoring a swing must not end item use.
+                        if (this.isMovementServerAuthoritative() || this.isLockMovementInput() || this.protocol < ProtocolInfo.v1_20_10_21) break packetswitch;
                         PlayerMissedSwingEvent pmse = new PlayerMissedSwingEvent(this);
                         this.server.getPluginManager().callEvent(pmse);
                         if (!pmse.isCancelled()) {
@@ -4778,9 +6270,27 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                             this.getAdventureSettings().set(Type.FLYING, playerToggleFlightEvent.isFlying());
                         }
                         break packetswitch;
+                    case PlayerActionPacket.ACTION_START_USING_ITEM:
+                        if (this.inventory != null && this.startAction < 0) {
+                            Item actionHeld = this.inventory.getItemInHand();
+                            if (!this.tryStartUsingHeldItem(actionHeld) && !this.isJavaClient()
+                                    && UsingItemReceive.isHoldToUseItem(actionHeld)) {
+                                this.needSendData = true;
+                            }
+                        }
+                        break packetswitch;
+                    case PlayerActionPacket.ACTION_START_ITEM_USE_ON:
+                    case PlayerActionPacket.ACTION_STOP_ITEM_USE_ON:
+                        // ViaProxy Java uses these as block-interaction compatibility markers.
+                        if (this.isJavaClient()) {
+                            break packetswitch;
+                        }
+                        break;
                 }
 
-                this.setUsingItem(false);
+                if (UsingItemReceive.shouldClearUsingOnUnhandledPlayerAction(this.isJavaClient(), playerActionPacket.action)) {
+                    this.setUsingItem(false);
+                }
                 break;
             case ProtocolInfo.INTERACT_PACKET:
                 if (!this.spawned || !this.isAlive()) {
@@ -4860,12 +6370,17 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     this.getServer().getLogger().debug(username + ": Block pick request for a block too far away");
                     return;
                 }
-                Item item = block.toItem();
+                // A placed shulker box keeps the tag of the item it came from (lore, plugin data);
+                // pick block creates a new item and must not copy that tag onto it.
+                Item item = block instanceof BlockShulkerBox shulkerBox ? shulkerBox.toPickItem() : block.toItem();
                 if (pickRequestPacket.addUserData) {
                     BlockEntity blockEntity = this.getLevel().getBlockEntityIfLoaded(this.temporalVector.setComponents(pickRequestPacket.x, pickRequestPacket.y, pickRequestPacket.z));
                     if (blockEntity != null) {
                         CompoundTag nbt = blockEntity.getCleanedNBT();
                         if (nbt != null) {
+                            nbt.remove(BlockShulkerBox.SOURCE_ITEM_TAG);
+                        }
+                        if (nbt != null && !nbt.isEmpty()) {
                             item.setCustomBlockData(nbt);
                             item.setLore("+(DATA)");
                         }
@@ -5081,21 +6596,24 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 //                    }
                 }
                 break;
-            case ProtocolInfo.BLOCK_ENTITY_DATA_PACKET:
+            case ProtocolInfo.BLOCK_ENTITY_DATA_PACKET: {
                 if (!this.spawned || !this.isAlive()) {
                     break;
                 }
                 BlockEntityDataPacket blockEntityDataPacket = (BlockEntityDataPacket) packet;
-                this.craftingType = CRAFTING_SMALL;
-                this.resetCraftingGridType();
-
                 pos = this.temporalVector.setComponents(blockEntityDataPacket.x, blockEntityDataPacket.y, blockEntityDataPacket.z);
-                if (pos.distanceSquared(this) > 10000) {
-                    break;
+                BlockEntity target = pos.distanceSquared(this) <= 10000 ? this.level.getBlockEntity(pos) : null;
+                boolean beaconUpdate = target instanceof BlockEntityBeacon;
+                if (!beaconUpdate) {
+                    this.craftingType = CRAFTING_SMALL;
+                    this.resetCraftingGridType();
                 }
 
-                BlockEntity t = this.level.getBlockEntity(pos);
-                if (t instanceof BlockEntitySpawnable) {
+                if (target instanceof BlockEntitySpawnable spawnable) {
+                    if (beaconUpdate && this.isInventorySAIGateActive()) {
+                        spawnable.spawnTo(this);
+                        break;
+                    }
                     CompoundTag nbt;
                     try {
                         nbt = NBTIO.read(blockEntityDataPacket.namedTag, ByteOrder.LITTLE_ENDIAN, true);
@@ -5103,11 +6621,17 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                         throw new RuntimeException(e);
                     }
 
-                    if (!((BlockEntitySpawnable) t).updateCompoundTag(nbt, this)) {
-                        ((BlockEntitySpawnable) t).spawnTo(this);
+                    if (!spawnable.updateCompoundTag(nbt, this)) {
+                        spawnable.spawnTo(this);
+                        if (beaconUpdate) {
+                            this.needSendInventory = true;
+                        }
+                    } else if (beaconUpdate) {
+                        this.resetCraftingGridType();
                     }
                 }
                 break;
+            }
             default:
                 break;
         }
@@ -5148,6 +6672,49 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         if (authPacket.getItemStackRequest() != null) {
             this.handleItemStackRequests(List.of(authPacket.getItemStackRequest()));
         }
+    }
+
+    private void handleAuthInputHoldToUse(PlayerAuthInputPacket authPacket) {
+        InventoryTransactionPacket authUse = authPacket.getItemUseTransaction();
+        boolean start = UsingItemReceive.authInputStartsUsingItem(authPacket);
+        if (this.inventory == null || (!start && authUse == null)) {
+            return;
+        }
+        Item held = this.inventory.getItemInHandFast();
+        if (this.isJavaClient() && start && (held instanceof ItemCrossbow || held instanceof ItemSpear)) {
+            this.tryStartUsingHeldItem(this.inventory.getItemInHand());
+        }
+        if (authUse != null && authUse.transactionType == InventoryTransactionPacket.TYPE_USE_ITEM
+                && authUse.transactionData instanceof UseItemData use
+                && use.actionType == InventoryTransactionPacket.USE_ITEM_ACTION_CLICK_AIR) {
+            this.handleHoldToUseClick(use, CrossbowInput.Source.AUTH_INPUT);
+        }
+        if (start && !this.isJavaClient() && this.spawned && this.isAlive() && this.startAction < 0) {
+            Item current = this.inventory.getItemInHand();
+            if (current instanceof ItemSpear && this.tryStartUsingHeldItem(current)) {
+                return;
+            }
+            if (UsingItemReceive.isHoldToUseItem(current)) {
+                this.sendIdleItemUse(authPacket.getTick());
+            }
+        }
+    }
+
+    private boolean handleHoldToUseClick(UseItemData use, CrossbowInput.Source source) {
+        long revision = this.inventory.getHeldItemRevision();
+        Item held = this.inventory.getItemInHand();
+        if (held instanceof ItemCrossbow || use.itemInHand instanceof ItemCrossbow) {
+            this.crossbowInput().click(use, source);
+        } else if (held instanceof ItemSpear || (!this.isJavaClient() && UsingItemReceive.isHoldToUseItem(held))) {
+            this.handleUseItemPress(held, use, revision);
+        } else if (use.itemInHand instanceof ItemSpear || (!this.isJavaClient()
+                && use.hotbarSlot != this.inventory.getHeldItemIndex() && UsingItemReceive.isHoldToUseItem(use.itemInHand))) {
+            // A delayed click must not select a previously held item.
+            this.needSendHeldItem = true;
+        } else {
+            return false;
+        }
+        return true;
     }
 
     public void handleInventoryTransactionPacket(InventoryTransactionPacket transactionPacket) {
@@ -5274,6 +6841,13 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
             if (a == null) {
                 this.getServer().getLogger().debug("Unmatched inventory action from " + this.username + ": " + networkInventoryAction);
+                this.needSendInventory = true;
+                return;
+            }
+
+            if (a instanceof BeaconItemAction) {
+                // 伴随提示的槽位扣款由客户端预演，服务器在方块实体确认包到达时结算。
+                // The client predicts the debit in this packet. The server settles it on block entity confirmation.
                 this.needSendInventory = true;
                 return;
             }
@@ -5453,7 +7027,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                             CompoundTag ta = (CompoundTag) tag;
                             if (ta.getCompound("buyA").getShort("id") == tradeInventory.getItem(0).getId()) {
                                 int tradeXP = ta.getInt("traderExp");
-                                this.addExperience(ta.getByte("rewardExp"));
+                                this.level.dropExpOrb(this, ta.getByte("rewardExp"));
                                 ent.addExperience(tradeXP);
                                 this.level.addSound(this, Sound.RANDOM_ORB, 0, 3f, this);
                             }
@@ -5530,12 +7104,19 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                         break;
                     }
 
-                    if (inventory.getHeldItemIndex() != useItemData.hotbarSlot) {
+                    if (useItemData.actionType == InventoryTransactionPacket.USE_ITEM_ACTION_CLICK_AIR
+                            && this.handleHoldToUseClick(useItemData, CrossbowInput.Source.INVENTORY_TRANSACTION)) {
+                        break;
+                    }
+
+                    boolean heldSlotChanged = inventory.getHeldItemIndex() != useItemData.hotbarSlot;
+                    if (heldSlotChanged) {
                         inventory.equipItem(useItemData.hotbarSlot);
                     }
 
                     switch (useItemData.actionType) {
                         case InventoryTransactionPacket.USE_ITEM_ACTION_CLICK_BLOCK:
+                            Level clickLevel = this.level;
                             boolean spamming = !server.doNotLimitInteractions
                                     && lastRightClickPos != null
                                     && System.currentTimeMillis() - lastRightClickTime < 100.0
@@ -5549,6 +7130,14 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                 return;
                             }
 
+                            Item clickBlockHeld = this.inventory.getItemInHand();
+                            if (UsingItemReceive.shouldKeepUsingOnClickBlock(
+                                    this.isJavaClient(),
+                                    this.isUsingItem(),
+                                    UsingItemReceive.isHoldToUseItem(clickBlockHeld),
+                                    heldSlotChanged)) {
+                                return;
+                            }
                             this.setUsingItem(false);
 
                             if (!(this.distance(blockVector.asVector3()) > (this.isCreative() ? 13 : 7))) {
@@ -5560,12 +7149,11 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                     Item serverItem = inventory.getItemInHand();
                                     Item clientItem = useItemData.itemInHand;
 
-                                    boolean canProceed = serverItem.equals(clientItem);
-                                    if (!canProceed && clientItem.isNull()
-                                            && serverItem.getCount() == 1
-                                            && serverItem.canBeActivated()) {
-                                        canProceed = true;
-                                    }
+                                    // 客户端预测整栈消耗时可能上报空气；方块自身能否激活（如末影之眼）与物品能否激活无关。
+                                    // A predicted full consumption may report air here; the block's own activation
+                                    // (e.g. the ender eye) does not depend on the item being activatable.
+                                    boolean canProceed = serverItem.equals(clientItem)
+                                            || UsingItemReceive.isPredictedFullConsumption(serverItem, clientItem);
 
                                     if (canProceed) {
                                         Item i = serverItem;
@@ -5592,24 +7180,29 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                 }
                             }
 
-                            if (blockVector.distanceSquared(this) > 10000) {
+                            if (this.level != clickLevel || blockVector.distanceSquared(this) > 10000) {
                                 break;
                             }
 
                             Block target = this.level.getBlock(blockVector.asVector3());
                             block = target.getSide(face);
 
-                            this.level.sendBlocks(new Player[]{this}, new Block[]{target, block}, UpdateBlockPacket.FLAG_NOGRAPHIC);
-                            this.level.sendBlocks(new Player[]{this}, new Block[]{target.getLevelBlockAtLayer(1), block.getLevelBlockAtLayer(1)}, UpdateBlockPacket.FLAG_NOGRAPHIC, 1);
+                            if (!this.sendRefusedBlockLayers(clickLevel, target)
+                                    || !this.sendRefusedBlockLayers(clickLevel, block)
+                                    || this.level != clickLevel) {
+                                break;
+                            }
 
                             if (target instanceof BlockDoor door && (door.getDamage() & 0x08) > 0) {
                                 Block part = target.down();
                                 if (part.getId() == target.getId()) {
                                     target = part;
-                                    this.level.sendBlocks(new Player[]{this}, new Block[]{target}, UpdateBlockPacket.FLAG_NOGRAPHIC);
-                                    this.level.sendBlocks(new Player[]{this}, new Block[]{target.getLevelBlockAtLayer(1)}, UpdateBlockPacket.FLAG_NOGRAPHIC, 1);
+                                    if (!this.sendRefusedBlockLayers(clickLevel, target)) {
+                                        break;
+                                    }
                                 }
                             }
+                            this.resendRefusedBlockActors(clickLevel, blockVector.asVector3(), blockVector.getSide(face).asVector3());
                             break;
                         case InventoryTransactionPacket.USE_ITEM_ACTION_BREAK_BLOCK:
                             if (!this.spawned || !this.isAlive()) {
@@ -5620,6 +7213,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
                             Item i = this.getInventory().getItemInHand();
                             Item oldItem = i.clone();
+                            Level breakLevel = this.level;
 
                             if (this.canInteract(blockVector.add(0.5, 0.5, 0.5), this.isCreative() ? 13 : 7)
                                     && (i = this.level.useBreakOn(blockVector.asVector3(), face, i, this, true)) != null) {
@@ -5637,25 +7231,20 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                 break;
                             }
 
+                            this.armDeniedCreativeBreakCorrection(blockVector);
                             inventory.sendContents(this);
                             inventory.sendHeldItem(this);
 
                             if (blockVector.distanceSquared(this) < 10000) {
-                                target = this.level.getBlock(blockVector.asVector3());
-                                this.level.sendBlocks(new Player[]{this}, new Block[]{target}, UpdateBlockPacket.FLAG_ALL_PRIORITY);
-
-                                BlockEntity blockEntity = this.level.getBlockEntity(blockVector.asVector3());
-                                if (blockEntity instanceof BlockEntitySpawnable) {
-                                    ((BlockEntitySpawnable) blockEntity).spawnTo(this);
+                                if (this.sendRefusedBlockLayers(breakLevel, blockVector.asVector3())) {
+                                    this.resendRefusedBlockActors(breakLevel, blockVector.asVector3());
                                 }
                             }
                             break;
                         case InventoryTransactionPacket.USE_ITEM_ACTION_CLICK_AIR:
-                            long currentClickAirTime = System.currentTimeMillis();
-                            if (!server.doNotLimitInteractions && (currentClickAirTime - lastClickAirTime) < 100) {
+                            if (!this.tryAcceptClickAir()) {
                                 return;
                             }
-                            lastClickAirTime = currentClickAirTime;
 
                             Vector3 directionVector = this.getDirectionVector();
                             if (inventory.getHeldItemIndex() != useItemData.hotbarSlot) {
@@ -5671,22 +7260,23 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                             }
 
                             item = this.inventory.getItemInHand();
-                            if (item instanceof ItemCrossbow && (this.isSpectator() || !item.onClickAir(this, directionVector))) {
-                                return;
-                            }
-
-                            if (!item.equalsFast(useItemData.itemInHand)) {
+                            boolean predictedFullConsumption = UsingItemReceive.isPredictedFullConsumption(
+                                    item, useItemData.itemInHand);
+                            if (!UsingItemReceive.shouldUseClickAirItem(item, useItemData.itemInHand)) {
+                                server.getLogger().debug(this.username + ": CLICK_AIR held item mismatch, server="
+                                        + item + ", client=" + useItemData.itemInHand);
                                 this.needSendHeldItem = true;
                                 break;
                             }
 
-                            PlayerInteractEvent interactEvent = new PlayerInteractEvent(this, item, directionVector, face, Action.RIGHT_CLICK_AIR);
-                            if (this.isSpectator()) {
-                                interactEvent.setCancelled();
+                            if (UsingItemReceive.shouldIgnoreDuplicateClickAirStart(
+                                    this.isUsingItem(),
+                                    UsingItemReceive.isHoldToUseItem(item),
+                                    this.startAction >= 0 ? this.server.getTick() - this.startAction : 0)) {
+                                break;
                             }
-                            this.server.getPluginManager().callEvent(interactEvent);
 
-                            if (interactEvent.isCancelled()) {
+                            if (!this.allowRightClickAir(item, directionVector, face)) {
                                 this.needSendHeldItem = true;
                                 break;
                             }
@@ -5710,7 +7300,31 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                 if (!item.onUse(this, ticksUsed)) {
                                     this.inventory.sendContents(this);
                                 }
+                            } else if (predictedFullConsumption) {
+                                this.needSendHeldItem = true;
                             }
+                            break;
+                        case InventoryTransactionPacket.USE_ITEM_ACTION_USE_AS_ATTACK:
+                            // 1.21.110+ clients jab with a spear through the attack button: they send this
+                            // action and no USE_ITEM_ON_ENTITY attack, so without it the jab neither hit
+                            // anything nor wore the spear down.
+                            if (this.isSpectator() || !this.spawned || !this.isAlive()) {
+                                break;
+                            }
+                            item = this.inventory.getItemInHand();
+                            if (!(item instanceof ItemSpear spear)) {
+                                break;
+                            }
+                            if (useItemData.itemInHand == null || !item.equalsFast(useItemData.itemInHand)) {
+                                this.needSendHeldItem = true;
+                                break;
+                            }
+                            int jabTick = this.server.getTick();
+                            if (!isSpearJabReady(this.lastSpearJabTick, jabTick, spear.getJabCooldownTicks())) {
+                                break;
+                            }
+                            this.lastSpearJabTick = jabTick;
+                            spear.onJab(this);
                             break;
                         default:
                             break;
@@ -5866,17 +7480,26 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     }
 
                     ReleaseItemData releaseItemData = (ReleaseItemData) transactionPacket.transactionData;
+                    boolean releasingSpear = this.inventory.getItemInHandFast() instanceof ItemSpear;
+                    if ((releasingSpear || !this.isJavaClient()) && (releaseItemData.hand != 0
+                            || releaseItemData.hotbarSlot != this.inventory.getHeldItemIndex())) {
+                        break;
+                    }
                     try {
                         switch (releaseItemData.actionType) {
                             case InventoryTransactionPacket.RELEASE_ITEM_ACTION_RELEASE:
+                                if (this.inventory.getItemInHandFast() instanceof ItemCrossbow) {
+                                    this.crossbowInput().release(releaseItemData);
+                                    return;
+                                }
                                 if (this.isUsingItem()) {
                                     item = this.inventory.getItemInHand();
                                     int ticksUsed = this.server.getTick() - this.startAction;
                                     if (!item.onRelease(this, ticksUsed)) {
                                         this.inventory.sendContents(this);
                                     }
-                                    this.setUsingItem(false);
-                                } else {
+                                    // The finally block clears even an early or rejected release.
+                                } else if (!releasingSpear) {
                                     this.inventory.sendContents(this);
                                 }
                                 return;
@@ -7925,6 +9548,43 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         // this.server.onPlayerLogin(this);
     }
 
+    /**
+     * Replays the block actions of a single input tick in causal order.
+     *
+     * <p>{@link cn.nukkit.network.protocol.PlayerAuthInputPacket} collects the block actions of a
+     * tick into an {@link java.util.EnumMap}, so the order in which the client sent them is lost and
+     * the values are iterated by {@link PlayerActionType} ordinal instead. The client finishes a
+     * block and reaches for the next one in one tick, sending
+     * {@code PREDICT_DESTROY_BLOCK(finished)} followed by {@code START_DESTROY_BLOCK(next)}; the
+     * ordinals replay that backwards, because {@code START_DESTROY_BLOCK} is the first constant of
+     * the enum and {@code PREDICT_DESTROY_BLOCK} is close to the last. Starting the next block first
+     * moves {@code lastBreak} to the current millisecond, and the completion that follows is then
+     * judged against a timer that started an instant ago: {@link cn.nukkit.level.Level#useBreakOn}
+     * reports {@code fastBreak} and the finished block is refused and sent back to the player.
+     *
+     * <p>Actions that END a destruction therefore run before the ones that begin or continue one.
+     * The sort is stable, so actions of the same group keep the order they already had.
+     */
+    static List<PlayerBlockActionData> orderBlockActions(Collection<PlayerBlockActionData> actions) {
+        if (actions.isEmpty()) {
+            return List.of();
+        }
+        List<PlayerBlockActionData> ordered = new ArrayList<>(actions);
+        if (ordered.size() > 1) {
+            ordered.sort(Comparator.comparingInt(action -> endsBlockDestruction(action.getAction()) ? 0 : 1));
+        }
+        return ordered;
+    }
+
+    /**
+     * Does this action end the destruction of a block rather than begin or continue one?
+     */
+    static boolean endsBlockDestruction(PlayerActionType action) {
+        return action == PlayerActionType.PREDICT_DESTROY_BLOCK
+                || action == PlayerActionType.ABORT_DESTROY_BLOCK
+                || action == PlayerActionType.STOP_DESTROY_BLOCK;
+    }
+
     private void onBlockBreakContinue(Vector3 pos, BlockFace face) {
         if (this.isBreakingBlock()) {
             Block block = this.level.getBlock(pos, false);
@@ -7949,12 +9609,16 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             return;
         }
 
-        Block target = this.level.getBlock(pos);
+        Level interactionLevel = this.level;
+        Block target = interactionLevel.getBlock(pos);
         PlayerInteractEvent playerInteractEvent = new PlayerInteractEvent(this, this.inventory.getItemInHand(), target, face,
                 target.getId() == 0 ? Action.LEFT_CLICK_AIR : Action.LEFT_CLICK_BLOCK);
         this.getServer().getPluginManager().callEvent(playerInteractEvent);
         if (playerInteractEvent.isCancelled()) {
             this.needSendHeldItem = true;
+            if (this.sendRefusedBlockLayers(interactionLevel, pos)) {
+                this.resendRefusedBlockActors(interactionLevel, pos);
+            }
             return;
         }
 
@@ -8031,16 +9695,15 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
         Item handItem = this.getInventory().getItemInHand();
         Item clone = handItem.clone();
+        Level breakLevel = this.level;
 
         boolean canInteract = this.canInteract(blockPos.add(0.5, 0.5, 0.5), this.isCreative() ? 13 : 7);
         if (canInteract) {
             handItem = this.level.useBreakOn(blockPos.asVector3(), face, handItem, this, true);
             if (handItem == null) {
-                this.level.sendBlocks(new Player[]{this}, new Vector3[]{blockPos.asVector3()}, UpdateBlockPacket.FLAG_ALL_PRIORITY);
-
-                BlockEntity blockEntity = this.level.getBlockEntity(blockPos.asVector3());
-                if (blockEntity instanceof BlockEntitySpawnable) {
-                    ((BlockEntitySpawnable) blockEntity).spawnTo(this);
+                this.armDeniedCreativeBreakCorrection(blockPos);
+                if (this.sendRefusedBlockLayers(breakLevel, blockPos.asVector3())) {
+                    this.resendRefusedBlockActors(breakLevel, blockPos.asVector3());
                 }
             } else if (this.isSurvival()) {
                 this.getFoodData().updateFoodExpLevel(0.005);
@@ -8061,14 +9724,90 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         inventory.sendContents(this);
         inventory.sendHeldItem(this);
 
+        this.armDeniedCreativeBreakCorrection(blockPos);
+
         if (blockPos.distanceSquared(this) < 10000) {
-            Vector3 pos = blockPos.asVector3();
-            this.level.sendBlocks(this, new Block[]{this.level.getBlock(pos, false)}, UpdateBlockPacket.FLAG_ALL_PRIORITY);
-            BlockEntity blockEntity = this.level.getBlockEntityIfLoaded(this.chunk, pos);
-            if (blockEntity instanceof BlockEntitySpawnable) {
-                ((BlockEntitySpawnable) blockEntity).spawnTo(this);
+            if (this.sendRefusedBlockLayers(breakLevel, blockPos.asVector3())) {
+                this.resendRefusedBlockActors(breakLevel, blockPos.asVector3());
             }
         }
+    }
+
+    /**
+     * 拒绝的预测交互后，仅从已加载区块的权威存储按层重发方块，不触发同步区块加载。
+     * <p>
+     * Restores both block layers from still-loaded authoritative storage after a refused prediction,
+     * never triggering a synchronous chunk load. Returns false when the world or chunk became invalid.
+     */
+    private boolean sendRefusedBlockLayers(Level origin, Vector3 pos) {
+        if (this.level != origin || !origin.isYInRange(pos.getFloorY())) {
+            return false;
+        }
+        FullChunk loaded = origin.getChunkIfLoaded(pos.getFloorX() >> 4, pos.getFloorZ() >> 4);
+        if (loaded == null) {
+            return false;
+        }
+        for (BlockLayer layer : BlockLayer.values()) {
+            // Packet listeners may teleport the player or replace/unload the chunk synchronously.
+            if (this.level != origin || origin.getChunkIfLoaded(pos.getFloorX() >> 4, pos.getFloorZ() >> 4) != loaded) {
+                return false;
+            }
+            Block block = origin.getBlock(loaded, pos.getFloorX(), pos.getFloorY(), pos.getFloorZ(), layer, false);
+            origin.sendBlocks(new Player[]{this}, new Block[]{block}, UpdateBlockPacket.FLAG_ALL_PRIORITY, layer);
+        }
+        return this.level == origin && origin.getChunkIfLoaded(pos.getFloorX() >> 4, pos.getFloorZ() >> 4) == loaded;
+    }
+
+    /**
+     * 方块层全部重发后，补发公开的方块实体数据，含互惠相邻的双箱另一半。
+     * <p>
+     * Resends public block-actor data after the block layers, including the second half of a live,
+     * adjacent, reciprocal double chest; never opens or mutates a container.
+     */
+    private void resendRefusedBlockActors(Level origin, Vector3... positions) {
+        if (this.level != origin) {
+            return;
+        }
+        List<BlockEntitySpawnable> actors = new ArrayList<>();
+        for (Vector3 pos : positions) {
+            BlockEntity actor = origin.getBlockEntityIfLoaded(pos);
+            if (actor instanceof BlockEntitySpawnable spawnable && !spawnable.closed
+                    && spawnable.getLevel() == origin) {
+                actors.add(spawnable);
+            }
+        }
+        // A refused prediction can flip or remove both halves; only a live reciprocal pair is relevant.
+        for (int i = 0; i < actors.size(); i++) {
+            if (actors.get(i) instanceof BlockEntityChest chest) {
+                BlockEntityChest pair = chest.getPair();
+                if (pair != null && !pair.closed && pair.getLevel() == origin
+                        && pair.getFloorY() == chest.getFloorY()
+                        && Math.abs(pair.getFloorX() - chest.getFloorX())
+                        + Math.abs(pair.getFloorZ() - chest.getFloorZ()) == 1
+                        && pair.getPair() == chest && origin.getBlockEntityIfLoaded(pair) == pair
+                        && !containsIdentity(actors, pair)) {
+                    actors.add(pair);
+                    if (!this.sendRefusedBlockLayers(origin, pair)) {
+                        actors.remove(actors.size() - 1);
+                    }
+                }
+            }
+        }
+        for (BlockEntitySpawnable actor : actors) {
+            if (this.level == origin && !actor.closed && actor.getLevel() == origin
+                    && origin.getBlockEntityIfLoaded(actor) == actor) {
+                actor.spawnTo(this);
+            }
+        }
+    }
+
+    private static boolean containsIdentity(List<BlockEntitySpawnable> actors, BlockEntitySpawnable actor) {
+        for (BlockEntitySpawnable present : actors) {
+            if (present == actor) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -8077,6 +9816,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
      * @param message message to send
      * @return successful
      */
+
     public boolean chat(String message) {
         this.resetCraftingGridType();
         this.craftingType = CRAFTING_SMALL;
@@ -8164,6 +9904,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     }
 
     public void setViewDistance(int distance) {
+        this.viewDistance = distance;
+        if (this.chunkRadius != distance) {
+            this.nextChunkOrderRun = 0;
+        }
         this.chunkRadius = distance;
 
         ChunkRadiusUpdatedPacket pk = new ChunkRadiusUpdatedPacket();
@@ -8174,6 +9918,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
     public int getViewDistance() {
         return this.chunkRadius;
+    }
+
+    public int getMaximumViewDistance() {
+        return this.viewDistance;
     }
 
     @Override
@@ -8202,7 +9950,14 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 return;
             }
             var pk = new CommandOutputPacket();
-            pk.messages.addAll(container.getMessages());
+            // 客户端只替换消息键，不解析参数中的 %key，因此参数需在服务端翻译
+            // The client resolves the message id only, not %key parameters, so localize them here
+            for (var msg : container.getMessages()) {
+                String[] params = msg.getParameters();
+                String[] localized = this.server.getLanguage().translateParamKeys(params);
+                pk.messages.add(localized == params ? msg
+                        : new CommandOutputMessage(msg.isInternal(), msg.getMessageId(), localized, msg.getRawMessage()));
+            }
             pk.commandOriginData = new CommandOriginData(CommandOriginData.Origin.PLAYER, this.getUniqueId(), "", null);//Only players can effect
             pk.type = CommandOutputType.ALL_OUTPUT;//Useless
             pk.successCount = container.getSuccessCount();//Useless,maybe used for server-client interaction
@@ -8226,10 +9981,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         if (!this.server.isLanguageForced()) {
             pk.type = TextPacket.TYPE_TRANSLATION;
             pk.message = this.server.getLanguage().translateString(message, parameters, "nukkit.");
-            for (int i = 0; i < parameters.length; i++) {
-                parameters[i] = this.server.getLanguage().translateString(parameters[i], parameters, "nukkit.");
-            }
-            pk.parameters = parameters;
+            pk.parameters = this.server.getLanguage().translateParamKeys(parameters);
         } else {
             pk.type = TextPacket.TYPE_RAW;
             pk.message = this.server.getLanguage().translateString(message, parameters);
@@ -8459,6 +10211,39 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     }
 
     /**
+     * Whether a spear jab arriving at {@code nowTick} may act. The client already waits for the
+     * spear's swing cool down before it sends the jab; the server only refuses jabs that come
+     * clearly faster than that, allowing a few ticks of network jitter.
+     */
+    static boolean isSpearJabReady(int lastJabTick, int nowTick, int coolDownTicks) {
+        if (lastJabTick == Integer.MIN_VALUE) {
+            return true;
+        }
+        return nowTick - lastJabTick >= Math.max(1, coolDownTicks - SPEAR_JAB_JITTER_TICKS);
+    }
+
+    private static final int SPEAR_JAB_JITTER_TICKS = 3;
+
+    /**
+     * Velocity of this player in blocks per tick from the last accepted movement, or zero when no
+     * movement came in the last {@value #RECENT_VELOCITY_TICKS} ticks (the player stands still).
+     */
+    public Vector3 getRecentVelocity() {
+        return recentVelocity(this.speed, this.speedSampleTick, this.speedSampleTicks, this.server.getTick());
+    }
+
+    static Vector3 recentVelocity(Vector3 speed, int sampleTick, int sampleTicks, int nowTick) {
+        if (speed == null || sampleTick < 0 || nowTick - sampleTick > RECENT_VELOCITY_TICKS) {
+            return new Vector3(0, 0, 0);
+        }
+        double ticks = Math.max(1, sampleTicks);
+        // speed holds from - to: the step backwards.
+        return new Vector3(-speed.x / ticks, -speed.y / ticks, -speed.z / ticks);
+    }
+
+    private static final int RECENT_VELOCITY_TICKS = 2;
+
+    /**
      * 判断指定itemCategory的冷却是否已经结束
      * <p>
      * Whether the cool down of the given item category has ended. Item behaviours must ask this
@@ -8523,7 +10308,17 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     }
 
     public void close(String message, String reason, boolean notify) {
-        this.close(new TextContainer(message), reason, notify);
+        this.close(message, reason, notify, null);
+    }
+
+    /**
+     * @param failReason 断连包的 wire 枚举（v1_20_40+ 编码为序数），null 保持 DISCONNECTED；
+     *                   调用方须确认客户端协议认识该序数
+     * @param failReason the wire fail reason (encoded as an ordinal since v1_20_40);
+     *                   null keeps DISCONNECTED, the caller must ensure the client's protocol knows the ordinal
+     */
+    public void close(String message, String reason, boolean notify, DisconnectFailReason failReason) {
+        this.close(new TextContainer(message), reason, notify, failReason);
     }
 
     public void close(TextContainer message) {
@@ -8535,9 +10330,19 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     }
 
     public void close(TextContainer message, String reason, boolean notify) {
+        this.close(message, reason, notify, null);
+    }
+
+    public void close(TextContainer message, String reason, boolean notify, DisconnectFailReason failReason) {
+        if (pendingLoginVerification != null) {
+            pendingLoginVerification.cancel();
+            pendingLoginVerification = null;
+        }
         if (this.connected && !this.closed) {
+            this.resetTransientItemUse();
             if (notify && !reason.isEmpty()) {
                 DisconnectPacket pk = new DisconnectPacket();
+                pk.reason = failReason != null ? failReason : DisconnectFailReason.DISCONNECTED;
                 if (!this.gameVersion.isNetEase() && this.protocol >= ProtocolInfo.v1_21_93) {
                     pk.message = TextFormat.clean(TextFormat.colorize(reason));
                 } else {
@@ -8677,9 +10482,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             this.namedTag.putString("Level", this.level.getFolderName());
             if (this.spawnPosition != null && this.spawnPosition.getLevel() != null) {
                 this.namedTag.putString("SpawnLevel", this.spawnPosition.getLevel().getFolderName());
-                this.namedTag.putInt("SpawnX", (int) this.spawnPosition.x);
-                this.namedTag.putInt("SpawnY", (int) this.spawnPosition.y);
-                this.namedTag.putInt("SpawnZ", (int) this.spawnPosition.z);
+                this.namedTag.putInt("SpawnX", this.spawnPosition.getFloorX());
+                this.namedTag.putInt("SpawnY", this.spawnPosition.getFloorY());
+                this.namedTag.putInt("SpawnZ", this.spawnPosition.getFloorZ());
             }
 
             if (spawnBlockPosition == null) {
@@ -8832,6 +10637,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     message = "death.attack.drown";
                     break;
 
+                case FREEZING:
+                    message = "death.attack.freeze";
+                    break;
+
                 case CONTACT:
                     if (cause instanceof EntityDamageByBlockEvent) {
                         int id = ((EntityDamageByBlockEvent) cause).getDamager().getId();
@@ -8883,6 +10692,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         this.server.getPluginManager().callEvent(ev);
 
         if (!ev.isCancelled()) {
+            this.resetTransientItemUse();
             if (this.fishing != null) {
                 this.stopFishing(false);
             }
@@ -9018,7 +10828,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         PlayerRespawnEvent playerRespawnEvent = new PlayerRespawnEvent(this, this.getSpawn());
         this.server.getPluginManager().callEvent(playerRespawnEvent);
 
-        Position respawnPos = playerRespawnEvent.getRespawnPosition();
+        Position respawnPos = compatibleSpawn(playerRespawnEvent.getRespawnPosition());
+        if (respawnPos == null) {
+            return;
+        }
 
         this.teleport(respawnPos, null);
 
@@ -9465,32 +11278,91 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         }
     }
 
+    /**
+     * 传送目标 3×3 就绪判定：拉取模式下还要求各列已派发方块数据。
+     * <p>
+     * Readiness for the 3×3 around the teleport target: in pull mode each column
+     * must also have dispatched its block data.
+     */
     protected boolean checkTeleportPosition() {
-        if (this.teleportPosition != null) {
-            int chunkX = (int) this.teleportPosition.x >> 4;
-            int chunkZ = (int) this.teleportPosition.z >> 4;
+        if (this.teleportPosition == null) return false;
+        int chunkX = this.teleportPosition.getChunkX();
+        int chunkZ = this.teleportPosition.getChunkZ();
 
-            int chunkSendRadius = Math.max(0, this.spawned ? this.chunkRadius : this.server.c_s_spawnThreshold);
-            int maxChunkOffset = Math.min(TELEPORT_CHUNK_READY_OFFSET, chunkSendRadius);
-            long chunkSendRadiusSqr = (long) chunkSendRadius * chunkSendRadius;
-            for (int X = -maxChunkOffset; X <= maxChunkOffset; ++X) {
-                for (int Z = -maxChunkOffset; Z <= maxChunkOffset; ++Z) {
-                    if ((long) X * X + (long) Z * Z > chunkSendRadiusSqr) {
-                        continue;
-                    }
-                    long index = Level.chunkHash(chunkX + X, chunkZ + Z);
-                    if (!this.usedChunks.containsKey(index) || !this.usedChunks.get(index)) {
-                        return false;
-                    }
+        int chunkSendRadius = Math.max(0, this.spawned ? this.chunkRadius : Math.max(this.chunkRadius, this.server.c_s_spawnThreshold));
+        int maxChunkOffset = Math.min(TELEPORT_CHUNK_READY_OFFSET, chunkSendRadius);
+        long chunkSendRadiusSqr = (long) chunkSendRadius * chunkSendRadius;
+        int tick = this.server.getTick();
+        for (int X = -maxChunkOffset; X <= maxChunkOffset; ++X) {
+            for (int Z = -maxChunkOffset; Z <= maxChunkOffset; ++Z) {
+                if ((long) X * X + (long) Z * Z > chunkSendRadiusSqr) {
+                    continue;
+                }
+                long index = Level.chunkHash(chunkX + X, chunkZ + Z);
+                if (!this.usedChunks.containsKey(index) || !this.usedChunks.get(index)) {
+                    return false;
+                }
+                if (!this.isColumnDataReady(index, tick)) {
+                    return false;
                 }
             }
-
-            this.spawnToAll();
-            this.teleportPosition = null;
-            return true;
         }
 
-        return false;
+        this.spawnToAll();
+        this.teleportPosition = null;
+        this.awaitingWorldLanding = false;
+        return true;
+    }
+
+    /**
+     * 出生点 3×3 是否有地形数据：非拉取模式恒为 true。
+     * <p>
+     * Whether spawn's 3×3 has terrain data: always true outside pull mode.
+     */
+    private boolean isSpawnAreaDataReady() {
+        if (!this.isSubChunkPullMode()) {
+            return true;
+        }
+        int centerX = this.getChunkX();
+        int centerZ = this.getChunkZ();
+        int tick = this.server.getTick();
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                if (!this.isColumnDataReady(Level.chunkHash(centerX + dx, centerZ + dz), tick)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 该列数据是否就绪；状态对象缺失(mock)时视为就绪。
+     * <p>
+     * Whether the column's data is ready; a missing state object (mocks) counts as ready.
+     */
+    private boolean isColumnDataReady(long index, int tick) {
+        PlayerSubChunkRequestState state = this.subChunkRequestState;
+        return state == null || state.isColumnDataReady(index, tick, DATA_WAIT_TICKS);
+    }
+
+    private void trackColumnSent(long index, LevelChunkPacket shell) {
+        PlayerSubChunkRequestState state = this.subChunkRequestState;
+        if (state == null) return;
+        int tick = this.server == null ? 0 : this.server.getTick();
+        if (this.sendingViewChunks && !this.isLandingColumn(index)) {
+            this.lastOuterChunkTick = tick;
+        }
+        state.onColumnSent(index, tick, shell != null);
+        if (shell != null && PlayerChunkTransfer.clearsOverlappingColumns(this.getGameVersion())) {
+            // 网易端还会在上限位置生成碰撞占位块。NetEase also installs a placeholder at the limit.
+            int limit = shell.subChunkLimit;
+            if (this.gameVersion.isNetEase() && limit >= 0) limit++;
+            state.rememberAdvertisedSections(index, this.level.getDimensionData(), limit);
+            this.getOrCreateChunkTransfer().onColumnSent(index, shell);
+        } else if (this.chunkTransfer != null) {
+            this.chunkTransfer.onColumnSent(index, shell);
+        }
     }
 
     protected void sendPlayStatus(int status) {
@@ -9506,6 +11378,15 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         } else {
             this.dataPacket(pk);
         }
+    }
+
+    @ApiStatus.Internal
+    public boolean checkTeleportDestination(Position target) {
+        if (canEnterFlatPosition(target)) {
+            return true;
+        }
+        this.sendMessage(MSG_FLAT_HEIGHT);
+        return false;
     }
 
     @Override
@@ -9526,6 +11407,8 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
         // HACK: solve the client-side teleporting bug (inside into the block)
         if (super.teleport(to.getY() == to.getFloorY() ? to.add(0, 0.00001, 0) : to, null)) { // null to prevent fire of duplicate EntityTeleportEvent
+            this.resetTransientItemUse();
+            this.cancelPendingPortalTransfer();
             this.removeAllWindows();
             this.formOpen = false;
 
@@ -9535,7 +11418,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             this.lastYaw = this.yaw;
             this.lastPitch = this.pitch;
 
-            if (from.getLevel() == to.getLevel()) { //TODO 跨世界时客户端不发flag，我们无法正确排除错误移动包
+            if (from.getLevel() == to.getLevel()) {
                 this.lastTeleportTick = this.server.getTick();
             }
             this.teleportPosition = this.getLocation();
@@ -9563,6 +11446,15 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         }
 
         return false;
+    }
+
+    private void cancelPendingPortalTransfer() {
+        // 已完成的传送已清空目标，保留其计时以避免在出口立即回传。
+        // Completed transfers have no target; preserve their timer to prevent an immediate return trip.
+        if (this.portalPos != null) {
+            this.portalPos = null;
+            this.inPortalTicks = 0;
+        }
     }
 
     public void checkSwimmingState() {
@@ -9593,6 +11485,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     public void teleportImmediate(Location location, TeleportCause cause) {
         Location from = this.getLocation();
         if (super.teleport(location.add(0, 0.00001, 0), cause)) {
+            // 立即传送会自行重置位置，不能让本次换维度抑制下一次普通传送。
+            // This transfer sends its own reset. Do not suppress the next regular teleport.
+            this.dimensionChangeInProgress = false;
+            this.cancelPendingPortalTransfer();
             this.removeAllWindows();
             this.formOpen = false;
 
@@ -9609,7 +11505,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
             this.teleportPosition = this.getLocation();
             this.forceMovement = this.teleportPosition.clone();
-            this.sendPosition(this.forceMovement, MovePlayerPacket.MODE_RESET);
+            // 网易端以重置模式切图时，会沿用旧地形预测下一步移动。
+            // NetEase can predict the next step against old terrain when a world transfer uses reset mode.
+            boolean worldTeleport = this.awaitingWorldLanding && !this.dimensionFix560 && from.level != this.level;
+            this.sendPosition(this.forceMovement, worldTeleport ? MovePlayerPacket.MODE_TELEPORT : MovePlayerPacket.MODE_RESET);
 
             this.resetFallDistance();
             this.orderChunks();
@@ -9885,6 +11784,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
     public void sendAllInventories() {
         for (Inventory inv : this.windows.keySet()) {
+            if (this.protocol < ProtocolInfo.v1_2_0 && !(inv instanceof PlayerInventory)) {
+                continue;
+            }
             inv.sendContents(this);
 
             if (inv instanceof PlayerInventory) {
@@ -9935,7 +11837,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             Item[] drops;
 
             if (this.craftingGrid != null) {
-                drops = this.inventory.addItem(this.craftingGrid.getContents().values().toArray(Item.EMPTY_ARRAY));
+                // Creative UI contents are free items: never return or drop them on reset.
+                // Closing a full inventory must not publish them to survival players.
+                drops = this.isCreative() ? Item.EMPTY_ARRAY
+                        : this.inventory.addItem(this.craftingGrid.getContents().values().toArray(Item.EMPTY_ARRAY));
                 this.craftingGrid.clearAll();
 
                 for (Item drop : drops) {
@@ -9943,7 +11848,8 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 }
             }
 
-            drops = this.inventory.addItem(this.getCursorInventory().getItem(0));
+            drops = this.isCreative() ? Item.EMPTY_ARRAY
+                    : this.inventory.addItem(this.getCursorInventory().getItem(0));
             this.playerUIInventory.getCursorInventory().clear(0);
 
             for (Item drop : drops) {
@@ -9953,13 +11859,12 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             // Don't trust the client to handle this
             this.moveBlockUIContents(Player.ANVIL_WINDOW_ID); // LOOM_WINDOW_ID is the same as ANVIL_WINDOW_ID?
             this.moveBlockUIContents(Player.ENCHANT_WINDOW_ID);
-            this.moveBlockUIContents(Player.BEACON_WINDOW_ID);
             this.moveBlockUIContents(Player.GRINDSTONE_WINDOW_ID);
             this.moveBlockUIContents(Player.SMITHING_WINDOW_ID);
             this.moveBlockUIContents(Player.STONECUTTER_WINDOW_ID);
             this.moveBlockUIContents(Player.CARTOGRAPHY_WINDOW_ID);
 
-            this.playerUIInventory.clearAll();
+            this.playerUIInventory.resetContents();
 
             if (this.craftingGrid instanceof BigCraftingGrid && this.connected) {
                 this.craftingGrid = this.playerUIInventory.getCraftingGrid();
@@ -9977,7 +11882,8 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     private void moveBlockUIContents(int window) {
         Inventory inventory = this.getWindowById(window);
         if (inventory instanceof FakeBlockUIComponent) {
-            Item[] drops = this.inventory.addItem(inventory.getContents().values().toArray(Item.EMPTY_ARRAY));
+            Item[] drops = this.isCreative() ? Item.EMPTY_ARRAY
+                    : this.inventory.addItem(inventory.getContents().values().toArray(Item.EMPTY_ARRAY));
             inventory.clearAll();
             for (Item drop : drops) {
                 this.level.dropItem(this, drop);
@@ -10033,7 +11939,13 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
     @Override
     public void onChunkChanged(FullChunk chunk) {
-        this.usedChunks.remove(Level.chunkHash(chunk.getX(), chunk.getZ()));
+        long index = Level.chunkHash(chunk.getX(), chunk.getZ());
+        // 已下发的列重载期间仍可被请求。Keep the column in view while the client is pulling its replacement.
+        boolean reloading = this.subChunkRequestState != null && this.subChunkRequestState.invalidateColumn(index);
+        Boolean previous = reloading ? this.usedChunks.replace(index, Boolean.FALSE) : this.usedChunks.remove(index);
+        if (previous != null) {
+            this.chunkOrderDirty = true;
+        }
     }
 
     @Override
@@ -10073,6 +11985,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         return getChunkCacheFromData(GameVersion.byProtocol(protocol, false), chunkX, chunkZ, subChunkCount, payload, dimension);
     }
 
+    private static final int MAX_CACHED_CHUNK_PACKET_BYTES = 1024 * 1024;
+    private static final ThreadLocal<LevelChunkPacket> CHUNK_CACHE_PACKET = new ThreadLocal<>();
+
     /**
      * Get chunk cache from data
      *
@@ -10086,36 +12001,59 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     public static BatchPacket getChunkCacheFromData(GameVersion gameVersion, int chunkX, int chunkZ, int subChunkCount, byte[] payload, int dimension) {
         int protocol = gameVersion.getProtocol();
 
-        LevelChunkPacket pk = new LevelChunkPacket();
-        pk.chunkX = chunkX;
-        pk.chunkZ = chunkZ;
-        pk.dimension = dimension;
-        pk.subChunkCount = subChunkCount;
-        pk.data = payload;
-        pk.protocol = protocol;
-        pk.gameVersion = gameVersion;
-        pk.tryEncode();
-
-        byte[] buf = pk.getBuffer();
-        BinaryStream batched = new BinaryStream(new byte[5 + buf.length]).reset();
-        batched.putUnsignedVarInt(buf.length);
-        batched.put(buf);
+        LevelChunkPacket pk = CHUNK_CACHE_PACKET.get();
+        if (pk != null) {
+            CHUNK_CACHE_PACKET.set(null);
+        } else {
+            pk = new LevelChunkPacket();
+        }
+        BinaryStream batched = ThreadCache.acquireBinaryStream();
         try {
-            byte[] bytes = batched.getBuffer();
+            pk.chunkX = chunkX;
+            pk.chunkZ = chunkZ;
+            pk.dimension = dimension;
+            pk.subChunkCount = subChunkCount;
+            pk.cacheEnabled = false;
+            pk.requestSubChunks = false;
+            pk.subChunkLimit = 0;
+            pk.blobIds = null;
+            pk.data = payload;
+            pk.clientBiomeUpdate = false;
+            pk.protocol = protocol;
+            pk.gameVersion = gameVersion;
+            pk.isEncoded = false;
+            pk.tryEncode();
+
+            byte[] pkBuf = pk.getBufferUnsafe();
+            int pkLen = pk.getCount();
+            batched.reset();
+            batched.reserve(5 + pkLen);
+            batched.putUnsignedVarInt(pkLen);
+            batched.put(pkBuf, 0, pkLen);
+
             BatchPacket compress = new BatchPacket();
             if (Server.getInstance().useSnappy && protocol >= ProtocolInfo.v1_19_30_23) {
-                compress.payload = SnappyCompression.compress(bytes);
+                compress.payload = SnappyCompression.compress(batched.getBuffer());
             } else if (protocol >= ProtocolInfo.v1_16_0) {
-                compress.payload = Zlib.deflateRaw(bytes, Server.getInstance().networkCompressionLevel);
-            }  else if(protocol > ProtocolInfo.v_0_15_10){
-                compress.payload = Zlib.deflatePre16Packet(bytes, Server.getInstance().networkCompressionLevel);
+                compress.payload = Zlib.deflateRaw(batched, Server.getInstance().networkCompressionLevel);
+            } else if(protocol > ProtocolInfo.v_0_15_10){
+                compress.payload = Zlib.deflatePre16Packet(batched.getBuffer(), Server.getInstance().networkCompressionLevel);
             }else{
                 // 0.11 - 0.12 - 0.13 - 0.14 - 0.15
-                compress.payload = Zlib.deflate(bytes, Server.getInstance().networkCompressionLevel);
+                compress.payload = Zlib.deflate(batched.getBuffer(), Server.getInstance().networkCompressionLevel);
             }
             return compress;
         } catch (Exception e) {
             throw new RuntimeException(e);
+        } finally {
+            ThreadCache.releaseBinaryStream(batched);
+            byte[] pkRaw = pk.getBufferUnsafe();
+            pk.data = null;
+            pk.blobIds = null;
+            pk.reset();
+            if (pkRaw != null && pkRaw.length <= MAX_CACHED_CHUNK_PACKET_BYTES && CHUNK_CACHE_PACKET.get() == null) {
+                CHUNK_CACHE_PACKET.set(pk);
+            }
         }
     }
 
@@ -10152,6 +12090,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
      * @param dimension dimension id
      */
     public void setDimension(int dimension) {
+        this.chunkTransfer = this.dimensionTransfers == null ? null : this.dimensionTransfers.remove(dimension);
         this.dimensionChangeInProgress = true;
 
         ChangeDimensionPacket changeDimensionPacket = new ChangeDimensionPacket();
@@ -10160,13 +12099,17 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         changeDimensionPacket.y = (float) this.y;
         changeDimensionPacket.z = (float) this.z;
         changeDimensionPacket.respawn = !this.isAlive();
+        this.dimensionLoadingScreenId = this.spawned && PlayerChunkTransfer.needsNetEaseViewSync(this.gameVersion)
+                ? (int) this.chunkDeliveryEpoch : null;
+        if (this.dimensionLoadingScreenId != null) this.getOrCreateChunkTransfer().beginDimensionView();
+        changeDimensionPacket.loadingScreenId = this.dimensionLoadingScreenId;
         this.dataPacket(changeDimensionPacket);
 
         if (this.protocol >= ProtocolInfo.v1_8_0) {
             NetworkChunkPublisherUpdatePacket pk0 = new NetworkChunkPublisherUpdatePacket();
-            pk0.position = new BlockVector3((int) this.x, (int) this.y, (int) this.z);
-            pk0.radius = this.chunkRadius << 4;
-            this.dataPacket(pk0);
+            pk0.position = this.asBlockVector3();
+            pk0.radius = this.chunkPublisherRadius();
+            this.sendChunkViewPacket(pk0);
         }
 
         if (this.protocol >= ProtocolInfo.v1_19_50_20) {
@@ -10176,6 +12119,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
     @Override
     protected void preSwitchLevel() {
+        this.resetTransientItemUse();
         // Remove old chunks
         this.unloadChunks(true);
     }
@@ -10252,6 +12196,8 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     public void setSprinting(boolean value, boolean send) {
         if (isSprinting() != value) {
             super.setSprinting(value);
+            // Metadata publication may synchronously change sprinting again.
+            if (isSprinting() != value) return;
             if (value) {
                 this.addMovementSpeedModifier(EntityMovementSpeedModifier.of(EntityMovementSpeedModifier.SPRINTING, 1.3f, EntityMovementSpeedModifier.Operation.MULTIPLY, send));
             } else {
@@ -10476,52 +12422,63 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 this.getLevel().addSound(new ExperienceOrbSound(this));
                 pickedXPOrb = server.getTick();
 
-                ArrayList<Integer> itemsWithMending = new ArrayList<>();
+                // Four armor slots, main hand and offhand; only damaged repairable items are candidates.
+                int[] itemsWithMending = null;
+                int mendingCount = 0;
                 for (int i = 0; i < 4; i++) {
                     Item item = inventory.getArmorItem(i);
-                    if (item.getDamage() != 0 && item.hasEnchantment(Enchantment.ID_MENDING)) {
-                        itemsWithMending.add(inventory.getSize() + i);
+                    if (isMendingCandidate(item)) {
+                        if (itemsWithMending == null) itemsWithMending = new int[6];
+                        itemsWithMending[mendingCount++] = inventory.getSize() + i;
                     }
                 }
 
                 Item hand = inventory.getItemInHandFast();
-                if (hand.getDamage() != 0 && hand.hasEnchantment(Enchantment.ID_MENDING)) {
-                    itemsWithMending.add(inventory.getHeldItemIndex());
+                if (isMendingCandidate(hand)) {
+                    if (itemsWithMending == null) itemsWithMending = new int[6];
+                    itemsWithMending[mendingCount++] = inventory.getHeldItemIndex();
                 }
 
                 Item offhand = this.getOffhandInventory().getItem(0);
-                if (offhand.getId() == Item.SHIELD && offhand.getDamage() != 0 && offhand.hasEnchantment(Enchantment.ID_MENDING)) {
-                    itemsWithMending.add(-1);
+                if (isMendingCandidate(offhand)) {
+                    if (itemsWithMending == null) itemsWithMending = new int[6];
+                    itemsWithMending[mendingCount++] = -1;
                 }
 
-                if (!itemsWithMending.isEmpty()) {
-                    int itemToRepair = itemsWithMending.get(ThreadLocalRandom.current().nextInt(itemsWithMending.size()));
+                if (mendingCount != 0) {
+                    int itemToRepair = itemsWithMending[ThreadLocalRandom.current().nextInt(mendingCount)];
                     boolean isOffhand = itemToRepair == -1;
 
                     Item toRepair = isOffhand ? offhand : this.inventory.getItem(itemToRepair);
-                    if (toRepair instanceof ItemDurable) {
-                        if (toRepair.getDamage() > 0) {
-                            int dmg = toRepair.getDamage() - (exp << 1); // repair 2 points per xp
-                            if (dmg < 0) {
-                                dmg = 0;
-                            }
-                            toRepair.setDamage(dmg);
-                            if (isOffhand) {
-                                this.getOffhandInventory().setItem(0, toRepair);
-                            } else {
-                                this.inventory.setItem(itemToRepair, toRepair);
-                            }
-                            return true;
+                    if (isMendingCandidate(toRepair)) {
+                        int damage = toRepair.getDamage();
+                        // Vanilla: 1 XP repairs 2 durability; XP left after the repair goes to the player
+                        int repaired = (int) Math.min(damage, (long) exp << 1);
+                        toRepair.setDamage(damage - repaired);
+                        boolean applied = isOffhand
+                                ? this.getOffhandInventory().setItem(0, toRepair)
+                                : this.inventory.setItem(itemToRepair, toRepair);
+                        if (applied) {
+                            exp -= repaired >> 1;
                         }
                     }
                 }
 
-                this.addExperience(exp);
+                if (exp > 0) {
+                    this.addExperience(exp);
+                }
                 return true;
             }
         }
 
         return false;
+    }
+
+    private static boolean isMendingCandidate(Item item) {
+        return item instanceof ItemDurable
+                && item.getDamage() > 0
+                && !item.isUnbreakable()
+                && item.hasEnchantment(Enchantment.ID_MENDING);
     }
 
     @Override
@@ -10661,6 +12618,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         return this.networkSession;
     }
 
+    private String getTransportName() {
+        return this.interfaz instanceof NetherNetInterface ? "NetherNet" : "RakNet";
+    }
+
     void queueResourcePackChunk(ResourcePack resourcePack, int chunkIndex) {
         PendingResourcePack pending = this.pendingResourcePacks.computeIfAbsent(resourcePack.getPackId(),
                 ignored -> new PendingResourcePack(resourcePack));
@@ -10745,6 +12706,211 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
         boolean isEmpty() {
             return this.requestedChunks.isEmpty();
+        }
+    }
+
+    void beginLoginVerification(LoginPacket packet, LoginChainVerifier verifier) {
+        if (pendingLoginVerification != null) {
+            return;
+        }
+        Skin loginSkin = packet.skin;
+        pendingLoginVerification = verifier.submit(packet.getBuffer(), (validated, failure) -> {
+            if (pendingLoginVerification == null) {
+                return;
+            }
+            pendingLoginVerification = null;
+            if (this.closed || !this.isConnected() || this.getCurrentLoginPhase() != SessionLoginPhase.LOGIN_RECEIVED) {
+                return;
+            }
+            if (failure instanceof ClientChainData.TooBigSkinException) {
+                this.close("", "disconnectionScreen.invalidSkin");
+                return;
+            }
+            if (failure != null || validated == null || !validated.isAuthenticationCurrent()) {
+                this.server.getLogger().debug("Rejected login verification from " + this.getAddress()
+                        + " (" + (failure == null ? "expired or missing result" : failure.getClass().getSimpleName()) + ")");
+                this.close("", "disconnectionScreen.invalidName");
+                return;
+            }
+            continueVerifiedLogin(loginSkin, validated);
+        });
+        if (pendingLoginVerification == null) {
+            this.sendPlayStatus(PlayStatusPacket.LOGIN_FAILED_SERVER_FULL, true);
+            this.close("", "disconnectionScreen.serverFull");
+        }
+    }
+
+    /**
+     * The name a verified login is known by: format codes removed and whitespace at either end
+     * trimmed.
+     * <p>
+     * Clients can report {@code "Name "} or {@code " Name"} for the account that otherwise logs
+     * in as {@code "Name"}. Left untrimmed, the padded form derived its own offline identity and
+     * its own player data file, so one account owned two inventories and a relog between the two
+     * spellings loaded whatever the other file still held. Trimming also stops the padded form
+     * from slipping past a name ban, the whitelist and the duplicate login check. Spaces inside
+     * the name are part of it and stay.
+     *
+     * @param chainUsername name from the verified login chain
+     * @return the trimmed name, or {@code null} when the chain carries none
+     */
+    static String verifiedLoginName(String chainUsername) {
+        String cleaned = TextFormat.clean(chainUsername);
+        return cleaned == null ? null : cleaned.strip();
+    }
+
+    // Called only by the main-thread AsyncTask completion after successful verification.
+    void continueVerifiedLogin(Skin loginSkin, ClientChainData validated) {
+        this.loginChainData = validated;
+        if (!loginChainData.isXboxAuthed() && server.xboxAuth) {
+            this.close("", "disconnectionScreen.notAuthenticated");
+            if (server.banXBAuthFailed) {
+                this.server.getNetwork().blockAddress(this.socketAddress.getAddress(), 5);
+                this.server.getLogger().notice("Blocked " + getAddress() + " for 5 seconds due to failed Xbox auth");
+            }
+            return;
+        }
+
+        if (this.server.isWaterdogCapable() && loginChainData.getWaterdogIP() != null) {
+            this.socketAddress = new InetSocketAddress(this.loginChainData.getWaterdogIP(), this.getRawPort());
+        }
+
+        this.version = loginChainData.getGameVersion();
+
+        // Use verified identity data from ClientChainData (signature-validated) as the source of truth
+        // The name is trimmed before anything keys on it: whitelist, bans, the duplicate login
+        // check, the name lookup table and the offline identity all see the same string.
+        // Replace mode keeps its historical form ("Name " -> "Name_") and is not trimmed.
+        String verifiedName = this.server.spaceMode == 2
+                ? TextFormat.clean(loginChainData.getUsername())
+                : verifiedLoginName(loginChainData.getUsername());
+        if (this.server.spaceMode == 2 && protocol >= ProtocolInfo.v1_16_0) {
+            verifiedName = verifiedName != null ? verifiedName.replace(" ", "_") : null;
+        }
+        if (this.isJavaClient() && !server.viaProxyUsernamePrefix.isBlank()) {
+            verifiedName = server.viaProxyUsernamePrefix + verifiedName;
+        }
+
+        this.username = verifiedName;
+        this.unverifiedUsername = null;
+        this.displayName = this.username;
+        this.iusername = Optional.ofNullable(this.username).map(s -> s.toLowerCase(Locale.ROOT)).orElse(null);
+        this.setDataProperty(new StringEntityData(DATA_NAMETAG, this.username), false);
+
+        this.server.getLogger().debug("Name: " + this.username + " Protocol: " + this.protocol + " Version: " + this.version);
+
+        this.randomClientId = loginChainData.getClientId();
+        this.minecraftId = loginChainData.getMinecraftId();
+
+        boolean valid = true;
+        // Length and characters are still checked on the raw name, exactly as before trimming
+        // existed: a short name padded with a space ("gg ") keeps logging in.
+        String rawVerifiedName = loginChainData.getUsername();
+        int len = rawVerifiedName == null ? 0 : rawVerifiedName.length();
+        if (((len > 16 || len < 3) && !gameVersion.isNetEase())
+                || rawVerifiedName == null || rawVerifiedName.trim().isEmpty()
+                || verifiedName == null || verifiedName.isBlank()) {
+            valid = false;
+        }
+
+        if (valid && !gameVersion.isNetEase()) {
+            for (int i = 0; i < len; i++) {
+                char c = rawVerifiedName.charAt(i);
+                if ((c >= 'a' && c <= 'z') ||
+                        (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') ||
+                        c == '_' || c == ' '
+                ) {
+                    continue;
+                }
+
+                valid = false;
+                break;
+            }
+        }
+
+        if (!valid || Objects.equals(this.iusername, "rcon") || Objects.equals(this.iusername, "console")) {
+            this.close("", "disconnectionScreen.invalidName");
+            return;
+        }
+
+        // An Xbox login has its own profile and is not affected by an unfolded offline name.
+        String foldBlock = loginChainData.isXboxAuthed() ? null : this.server.profileFoldBlockReason(this.iusername);
+        if (foldBlock != null) {
+            this.server.getLogger().warning("Refused the offline login of " + this.username + ": the player data "
+                    + "saved under a padded spelling of this name was not folded at startup (" + foldBlock + ")");
+            this.close("", "Your player data is unavailable, please contact the server administrators");
+            return;
+        }
+
+        // 身份派生须在校验之后：名字清理后为空的登录已在上面被拒绝，派生异常才不会逃逸
+        // Identity derivation must follow validation: names that clean to empty were
+        // rejected above, so the derivation cannot throw past this point
+        this.uuid = loginChainData.getClientUUID(verifiedName);
+        this.rawUUID = Binary.writeUUID(this.uuid);
+
+        // 网易皮肤归属：登录链 uid 即皮肤拥有者，写入 Skin 供换肤与存档携带
+        // NetEase skin ownership: the login-chain uid owns this skin; stored on Skin for later
+        // skin changes and persistence
+        if (this.gameVersion.isNetEase()) {
+            Long netEaseUid = loginChainData.getNetEaseUID();
+            if (netEaseUid != null && netEaseUid > 0) {
+                loginSkin.setUdid(Long.toString(netEaseUid));
+            }
+        }
+
+        if (!loginSkin.isValid(this.protocol)) {
+            this.close("", "disconnectionScreen.invalidSkin");
+            return;
+        }
+        Skin skin = loginSkin;
+        this.setSkin(skin.isPersona() && !this.getServer().personaSkins ? skin.getDefaultSkin() : skin);
+
+        // NetherNet 跳过加密握手，登录链改用信令身份断言绑定，防止捕获的链被重放
+        // NetherNet skips the encryption handshake, so bind the login chain to the signaling identity instead
+        if (this.interfaz instanceof NetherNetInterface netherNet) {
+            String identityRefusal = netherNet.checkIdentityBinding(
+                    this.networkSession, this.loginChainData.getIdentityPublicKey());
+            if (identityRefusal != null) {
+                log.warn("Refusing a NetherNet login from {}: {}", this.getSocketAddress(), identityRefusal);
+                this.close("", "disconnectionScreen.notAuthenticated");
+                return;
+            }
+        }
+
+        PlayerPreLoginEvent playerPreLoginEvent;
+        this.server.getPluginManager().callEvent(playerPreLoginEvent = new PlayerPreLoginEvent(this, "Plugin reason"));
+        if (playerPreLoginEvent.isCancelled()) {
+            this.close("", playerPreLoginEvent.getKickMessage());
+            return;
+        }
+
+        if (this.isEnableNetworkEncryption()) {
+            this.server.getScheduler().scheduleAsyncTask(InternalPlugin.INSTANCE, new PrepareEncryptionTask(this) {
+                @Override
+                public void onCompletion(Server server) {
+                    if (!Player.this.isConnected()) {
+                        return;
+                    }
+
+                    if (this.getHandshakeJwt() == null || this.getEncryptionKey() == null || this.getEncryptionCipher() == null || this.getDecryptionCipher() == null) {
+                        Player.this.close("", "Network Encryption error");
+                        return;
+                    }
+
+                    ServerToClientHandshakePacket pk = new ServerToClientHandshakePacket();
+                    pk.setJwt(this.getHandshakeJwt());
+                    Player.this.syncLoginPhase(SessionLoginPhase.ENCRYPTION_REQUEST_SENT);
+                    Player.this.forceDataPacket(pk, () -> {
+                        Player.this.syncAwaitingEncryptionHandshake(true);
+                        Player.this.syncLoginPhase(SessionLoginPhase.AWAITING_ENCRYPTION_RESPONSE);
+                        Player.this.getNetworkSession().beginLegacyInboundEncryptionGraceWindow();
+                        Player.this.getNetworkSession().setEncryption(this.getEncryptionKey(), this.getEncryptionCipher(), this.getDecryptionCipher());
+                    }, ImmediatePacketMode.DIRECT_WRITE);
+                }
+            });
+        } else {
+            this.processPreLogin();
         }
     }
 
@@ -10931,6 +13097,33 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         }
     }
 
+    /**
+     * 回收界面（工作站/交易）输入物品：有限模式收回背包、溢出掉落在玩家处；
+     * 创造模式物品是免费内容，直接丢弃，绝不让其进入有限世界。
+     * Resolve transient UI input items under the current mode: finite modes recover
+     * them into the backpack and drop the overflow at the player, creative discards
+     * these free items so they never reach finite modes.
+     *
+     * @param items input items held by a transient UI (workstation or trade slots)
+     */
+    public void returnUiItems(Item... items) {
+        // Creative UI contents are free items: never return or drop them on close.
+        if (this.isCreative()) {
+            return;
+        }
+        for (Item item : items) {
+            if (item.isNull()) {
+                continue;
+            }
+            Item[] drops = this.inventory.addItem(item);
+            for (Item drop : drops) {
+                if (!this.dropItem(drop)) {
+                    this.level.dropItem(this, drop);
+                }
+            }
+        }
+    }
+
     public boolean isMovementServerAuthoritative() {
         return this.getAuthoritativeMovementMode() != AuthoritativeMovementMode.CLIENT;
     }
@@ -10973,7 +13166,25 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         return this.isInventoryServerAuthoritative();
     }
 
+    /**
+     * Whether this connection proved it holds the private key of its login chain's identity: RakNet
+     * through the Bedrock encryption handshake, NetherNet through the signaling assertion signed over
+     * the DTLS fingerprints of the same connection. A well-signed chain without this proof may be a
+     * replay of one the player sent to another server.
+     */
+    public boolean isLoginKeyProven() {
+        if (this.networkSession instanceof NetherNetPlayerSession netherNet) {
+            return netherNet.isIdentityKeyBound();
+        }
+        return this.isEnableNetworkEncryption();
+    }
+
     public boolean isEnableNetworkEncryption() {
+        // NetherNet 会话已由 DTLS 加密，客户端会以明文回应加密握手导致断连，故跳过
+        // NetherNet rides DTLS and a real client answers the handshake in plaintext, so skip it
+        if (this.interfaz instanceof NetherNetInterface) {
+            return false;
+        }
         return protocol >= ProtocolInfo.v1_7_0 && this.server.encryptionEnabled /*&& loginChainData.isXboxAuthed()*/;
     }
 

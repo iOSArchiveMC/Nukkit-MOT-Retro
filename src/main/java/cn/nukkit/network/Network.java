@@ -3,10 +3,7 @@ package cn.nukkit.network;
 import cn.nukkit.*;
 import cn.nukkit.network.process.DataPacketManager;
 import cn.nukkit.network.protocol.*;
-import cn.nukkit.network.protocol.netease.ConfirmSkinPacket;
-import cn.nukkit.network.protocol.netease.NeteaseJsonPacket;
-import cn.nukkit.network.protocol.netease.PyRpcPacket;
-import cn.nukkit.network.protocol.netease.SyncSkinPacket;
+import cn.nukkit.network.protocol.netease.*;
 import cn.nukkit.network.protocol.v113.*;
 import cn.nukkit.network.protocol.v20.AddMobPacket;
 import cn.nukkit.network.protocol.v20.MoveEntityPosRotPacket;
@@ -29,7 +26,10 @@ import java.io.ByteArrayInputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ProtocolException;
+import java.nio.ByteBuffer;
 import java.util.*;
+import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * @author MagicDroidX
@@ -63,7 +63,7 @@ public class Network {
 
     private final Server server;
 
-    private final Set<SourceInterface> interfaces = new HashSet<>();
+    private final Set<SourceInterface> interfaces = new CopyOnWriteArraySet<>();
 
     private final Set<AdvancedSourceInterface> advancedInterfaces = new HashSet<>();
 
@@ -74,7 +74,12 @@ public class Network {
     private String subName;
 
     private final List<NetworkIF> hardWareNetworkInterfaces;
-    private final LinkedList<NetWorkStatisticData> netWorkStatisticDataList = new LinkedList<>();
+    private final AtomicBoolean networkStatisticsPending = new AtomicBoolean();
+    private final AtomicBoolean networkStatisticsFailureReported = new AtomicBoolean();
+    private volatile NetworkStatisticsSnapshot networkStatistics;
+
+    private record NetworkStatisticsSnapshot(long sent, long received, long upload, long download) {
+    }
 
     public Network(Server server) {
         this.registerPackets();
@@ -97,37 +102,62 @@ public class Network {
     }
 
     public double getUpload() {
-        //return upload;
-        if (netWorkStatisticDataList.size() < 2) {
-            return 0;
-        }
-        return netWorkStatisticDataList.get(1).upload - netWorkStatisticDataList.get(0).upload;
+        NetworkStatisticsSnapshot snapshot = networkStatistics;
+        return snapshot == null ? 0 : snapshot.upload;
     }
 
     public double getDownload() {
-        //return download;
-        if (netWorkStatisticDataList.size() < 2) {
-            return 0;
-        }
-        return netWorkStatisticDataList.get(1).download - netWorkStatisticDataList.get(0).download;
+        NetworkStatisticsSnapshot snapshot = networkStatistics;
+        return snapshot == null ? 0 : snapshot.download;
     }
 
+    /**
+     * Request a host NIC sample without performing hardware I/O on the tick thread.
+     * The getters expose byte deltas between the latest two completed samples,
+     * preserving the historical units (not an elapsed-time-normalized rate).
+     */
     public void resetStatistics() {
-        /*this.upload = 0;
-        this.download = 0;*/
-        long upload = 0;
-        long download = 0;
-        if (netWorkStatisticDataList.size() > 1) {
-            netWorkStatisticDataList.removeFirst();
+        if (hardWareNetworkInterfaces == null || hardWareNetworkInterfaces.isEmpty()
+                || !networkStatisticsPending.compareAndSet(false, true)) {
+            return;
         }
-        if (this.hardWareNetworkInterfaces != null) {
-            for (NetworkIF networkIF : this.hardWareNetworkInterfaces) {
+        try {
+            // This pool is owned and stopped by ServerScheduler. Single-flight keeps
+            // slow OSHI reads from creating a backlog or overlapping NIC updates.
+            server.getScheduler().getAsyncPool().execute(this::sampleNetworkStatistics);
+        } catch (RuntimeException e) {
+            networkStatisticsPending.set(false);
+            reportNetworkStatisticsFailure(e);
+        }
+    }
+
+    private void sampleNetworkStatistics() {
+        try {
+            long sent = 0;
+            long received = 0;
+            for (NetworkIF networkIF : hardWareNetworkInterfaces) {
                 networkIF.updateAttributes();
-                upload += networkIF.getBytesSent();
-                download += networkIF.getBytesRecv();
+                sent += networkIF.getBytesSent();
+                received += networkIF.getBytesRecv();
             }
+            NetworkStatisticsSnapshot previous = networkStatistics;
+            // Publish totals and their deltas together, only after every NIC was read.
+            networkStatistics = new NetworkStatisticsSnapshot(sent, received,
+                    previous == null ? 0 : sent - previous.sent,
+                    previous == null ? 0 : received - previous.received);
+            networkStatisticsFailureReported.set(false);
+        } catch (RuntimeException e) {
+            // Keep the last complete sample; a later tick may retry the read.
+            reportNetworkStatisticsFailure(e);
+        } finally {
+            networkStatisticsPending.set(false);
         }
-        netWorkStatisticDataList.add(new NetWorkStatisticData(upload, download));
+    }
+
+    private void reportNetworkStatisticsFailure(RuntimeException error) {
+        if (networkStatisticsFailureReported.compareAndSet(false, true)) {
+            log.warn("Unable to refresh host network statistics; retaining the last complete sample", error);
+        }
     }
 
     public Set<SourceInterface> getInterfaces() {
@@ -270,14 +300,15 @@ public class Network {
     }
 
     public boolean processBatch(byte[] payload, Collection<DataPacket> packets, CompressionProvider compression, int raknetProtocol, Player player) {
-        return this.processBatch(payload, packets, compression, raknetProtocol, player, true);
+        return this.processBatchMeasured(payload, packets, compression, raknetProtocol, player, true).success();
     }
 
     public boolean processBatchQuietly(byte[] payload, Collection<DataPacket> packets, CompressionProvider compression, int raknetProtocol, Player player) {
-        return this.processBatch(payload, packets, compression, raknetProtocol, player, false);
+        return this.processBatchMeasured(payload, packets, compression, raknetProtocol, player, false).success();
     }
 
-    private boolean processBatch(byte[] payload, Collection<DataPacket> packets, CompressionProvider compression, int raknetProtocol, Player player, boolean warnOnFailure) {
+    public BatchProcessResult processBatchMeasured(byte[] payload, Collection<DataPacket> packets, CompressionProvider compression,
+                                                   int raknetProtocol, Player player, boolean warnOnFailure) {
         int maxSize = 3145728; // 3 * 1024 * 1024
         if (player != null && player.getSkin() == null) {
             maxSize = 6291456; // 6 * 1024 * 1024
@@ -297,12 +328,26 @@ public class Network {
             } else if (log.isDebugEnabled()) {
                 log.debug("Exception while decompressing batch packet (compression={}, {} bytes)", compression, payload.length, e);
             }
-            return false;
+            return BatchProcessResult.failed(maxSize, MAX_BATCH_PACKET_COUNT, e);
+        }
+
+        // Providers such as NONE do not enforce the requested decompression limit themselves.
+        if (data.length > maxSize) {
+            ProtocolException failure = new ProtocolException("Decompressed batch exceeds " + maxSize + " bytes");
+            if (warnOnFailure) {
+                log.warn("Rejected oversized decoded batch (compression={}, decompressed={} bytes)", compression, data.length);
+            }
+            return BatchProcessResult.failed(data.length, 0, failure);
         }
 
         BinaryStream stream = new BinaryStream(data);
         int count = 0;
         try {
+            boolean awaitingLogin = raknetProtocol == 8 && (player == null || player.protocol == Integer.MAX_VALUE);
+            // 主线程处理登录前，临时版本只用于当前批次，不能写回玩家。
+            // Keep the fallback local until the main thread dispatches Login.
+            GameVersion batchVersion = awaitingLogin ? GameVersion.getLastVersion() : null;
+            int headerStyle = raknetProtocol == 7 ? HEADER_SINGLE : HEADER_VARINT;
             while (!stream.feof()) {
                 count++;
                 if (count > MAX_BATCH_PACKET_COUNT) {
@@ -310,21 +355,31 @@ public class Network {
                 }
                 byte[] buf = stream.getByteArray();
 
-                ByteArrayInputStream bais = new ByteArrayInputStream(buf);
-
-                boolean netEaseRaknet = raknetProtocol == 8 && Server.getInstance().netEaseMode;
-                if (netEaseRaknet) {
-                    raknetProtocol = 9;
+                if (buf.length == 0) {
+                    throw new ProtocolException("Empty packet in batch");
                 }
 
+                if (raknetProtocol == 8 && batchVersion == null) {
+                    batchVersion = resolveBatchGameVersion(player, raknetProtocol);
+                    headerStyle = postLoginHeaderStyle(batchVersion);
+                }
+                boolean legacyLogin = awaitingLogin && buf[0] == ProtocolInfo.LOGIN_PACKET;
+                if (legacyLogin) {
+                    headerStyle = sniffPreLoginHeaderStyle(buf);
+                    awaitingLogin = false;
+                }
+
+                ByteArrayInputStream bais = new ByteArrayInputStream(buf);
                 int packetId;
-                switch (raknetProtocol) {
-                    case 7:
+                switch (headerStyle) {
+                    case HEADER_SINGLE:
                         packetId = bais.read();
                         break;
-                    case 8:
+                    case HEADER_THREE:
                         packetId = bais.read();
-                        bais.skip(2L);
+                        if (bais.skip(2L) != 2L) {
+                            throw new ProtocolException("Truncated three-byte packet header");
+                        }
                         break;
                     default:
                         int header = (int) VarInt.readUnsignedVarInt(bais);
@@ -334,9 +389,7 @@ public class Network {
                         break;
                 }
 
-                // Save the player's original protocol before resolveBatchGameVersion mutates it
-                int originalPlayerProtocol = player != null ? player.protocol : 0;
-                GameVersion packetGameVersion = this.resolveBatchGameVersion(player, netEaseRaknet);
+                GameVersion packetGameVersion = batchVersion != null ? batchVersion : resolveBatchGameVersion(player, raknetProtocol);
                 DataPacket pk = this.getPacket(packetId, packetGameVersion);
 
                 if (pk != null) {
@@ -344,21 +397,7 @@ public class Network {
                     pk.gameVersion = packetGameVersion;
                     pk.setBuffer(buf, buf.length - bais.available());
                     try {
-                        if (raknetProtocol > 8) {
-                            pk.decode();
-                        } else { // version < 1.6
-                            int headerLength;
-                            if (player != null && originalPlayerProtocol != Integer.MAX_VALUE) {
-                                headerLength = pk.protocol < ProtocolInfo.v1_2_0 ? 1 : 3;
-                            } else {
-                                // Pre-login legacy clients (player not yet created, or MCPE protocol not
-                                // negotiated) have nothing to derive the header width from: RakNet 8 spans
-                                // both header styles, so sniff the MCPE protocol instead.
-                                headerLength = inferLegacyHeaderLength(buf, raknetProtocol);
-                            }
-                            pk.setBuffer(buf, headerLength);
-                            pk.decode();
-                        }
+                        pk.decode();
                     } catch (Exception e) {
                         if (log.isTraceEnabled()) {
                             log.trace("Dumping Packet\n{}", ByteBufUtil.prettyHexDump(Unpooled.wrappedBuffer(buf)));
@@ -366,6 +405,9 @@ public class Network {
                         throw new IllegalStateException("Unable to decode " + pk.getClass().getSimpleName(), e);
                     }
 
+                    if (legacyLogin && pk instanceof LoginPacket login && ProtocolInfo.SUPPORTED_PROTOCOLS.contains(login.getProtocol())) {
+                        batchVersion = login.getGameVersion();
+                    }
                     packets.add(pk);
                 } else {
                     log.debug("Received unknown packet with ID: {}", Integer.toHexString(packetId));
@@ -379,35 +421,56 @@ public class Network {
                 log.debug("Error whilst decoding batch packet (decoded {} packets, compression={}, decompressed={} bytes)",
                         count, compression, data.length, e);
             }
-            return false;
+            return BatchProcessResult.failed(data.length, Math.min(count, MAX_BATCH_PACKET_COUNT), e);
         }
-        return count > 0;
+        if (count == 0) {
+            return BatchProcessResult.failed(data.length, 0, null);
+        }
+        return BatchProcessResult.success(data.length, count);
     }
 
-    /**
-     * 推断未登录阶段老客户端（raknet ≤ 8，player 尚未创建或协议未协商）batch 内层包头宽度。
-     * RakNet 8 同时覆盖 MCPE 1.0/1.1（1 字节头）与 1.2–1.5（3 字节头），无法从 RakNet 版本区分；
-     * 改为嗅探包 ID 后的协议号（大端，与 LoginPacket 的 getInt 读取一致），命中 SUPPORTED_PROTOCOLS 即为 1 字节头。
-     * <p>
-     * Infers the inner batch header width for pre-login legacy clients (raknet &le; 8, player not yet
-     * created or MCPE protocol not negotiated). RakNet 8 spans both MCPE 1.0/1.1 (1-byte header) and
-     * 1.2-1.5 (3-byte header), so sniff the MCPE protocol int after the packet id (big-endian,
-     * matching LoginPacket's getInt read) instead of guessing from the RakNet version.
-     */
-    private static int inferLegacyHeaderLength(byte[] buf, int raknetProtocol) {
-        if (raknetProtocol == 7) {
-            return 1;
+    /** Work performed while decoding one compressed batch, including frames with unknown packet IDs. */
+    public record BatchProcessResult(boolean success, int decompressedBytes, int framedPackets, Throwable failure) {
+
+        static BatchProcessResult success(int decompressedBytes, int framedPackets) {
+            return new BatchProcessResult(true, decompressedBytes, framedPackets, null);
         }
-        if (buf.length >= 5) {
-            int candidate = (buf[1] & 0xFF) << 24 | (buf[2] & 0xFF) << 16 | (buf[3] & 0xFF) << 8 | (buf[4] & 0xFF);
-            if (ProtocolInfo.SUPPORTED_PROTOCOLS.contains(candidate)) {
-                return 1;
+
+        static BatchProcessResult failed(int decompressedBytes, int framedPackets, Throwable failure) {
+            return new BatchProcessResult(false, decompressedBytes, framedPackets, failure);
+        }
+    }
+
+    private static final int HEADER_SINGLE = 1;
+    private static final int HEADER_THREE = 3;
+    private static final int HEADER_VARINT = -1;
+
+    private static int postLoginHeaderStyle(GameVersion gameVersion) {
+        if (gameVersion.isNetEase() || gameVersion.getProtocol() > ProtocolInfo.v1_5_0) {
+            return HEADER_VARINT;
+        }
+        return gameVersion.getProtocol() < ProtocolInfo.v1_2_0 ? HEADER_SINGLE : HEADER_THREE;
+    }
+
+    private static int sniffPreLoginHeaderStyle(byte[] buf) {
+        if (buf.length < HEADER_SINGLE + Integer.BYTES) {
+            return HEADER_VARINT;
+        }
+
+        ByteBuffer login = ByteBuffer.wrap(buf);
+        int protocol = login.getInt(HEADER_SINGLE);
+        // 两个零子客户端 ID 加协议号高位读作零。拒绝未支持的版本时也需要正确的包头。
+        // Zero sub-client IDs and the high protocol bytes read as zero. Even rejected versions need the right header.
+        if (protocol == 0 && buf.length >= HEADER_THREE + Integer.BYTES) {
+            int legacyProtocol = login.getInt(HEADER_THREE);
+            if (legacyProtocol >= ProtocolInfo.v1_2_0 && legacyProtocol <= ProtocolInfo.v1_5_0) {
+                return HEADER_THREE;
             }
         }
-        return 3;
+        return protocol > 0 && protocol < ProtocolInfo.v1_2_0 ? HEADER_SINGLE : HEADER_VARINT;
     }
 
-    private GameVersion resolveBatchGameVersion(Player player, boolean netEase) {
+    private GameVersion resolveBatchGameVersion(Player player, int raknetProtocol) {
         if (player == null) {
             return GameVersion.getLastVersion();
         }
@@ -420,6 +483,8 @@ public class Network {
         if (player.protocol == Integer.MAX_VALUE) {
             gameVersion = GameVersion.getLastVersion();
         } else {
+            boolean netEase = raknetProtocol == 8 && Server.getInstance().netEaseMode
+                    && player.protocol >= GameVersion.V1_20_50_NETEASE.getProtocol();
             gameVersion = GameVersion.byProtocol(player.protocol, netEase);
             if (gameVersion == null) {
                 gameVersion = GameVersion.getLastVersion();
@@ -1073,6 +1138,7 @@ public class Network {
             .registerPacket(ProtocolInfo_v113.DISCONNECT_PACKET, DisconnectPacket.class)
             .registerPacket(ProtocolInfo_v113.DROP_ITEM_PACKET, DropItemPacket_v113.class)
             .registerPacket(ProtocolInfo_v113.ENTITY_EVENT_PACKET, EntityEventPacket.class)
+            .registerPacket(ProtocolInfo_v113.MOB_EFFECT_PACKET, MobEffectPacket.class)
             .registerPacket(ProtocolInfo_v113.UPDATE_ATTRIBUTES_PACKET, UpdateAttributesPacket.class)
             .registerPacket(ProtocolInfo_v113.ENTITY_FALL_PACKET, EntityFallPacket.class)
             .registerPacket(ProtocolInfo_v113.EXPLODE_PACKET, ExplodePacket_v113.class)
@@ -1217,6 +1283,9 @@ public class Network {
             .registerPacket(ProtocolInfo.UPDATE_ATTRIBUTES_PACKET, UpdateAttributesPacket.class)
             .registerPacket(ProtocolInfo.UPDATE_BLOCK_PACKET, UpdateBlockPacket.class)
             .registerPacket(ProtocolInfo.COMMAND_BLOCK_UPDATE_PACKET, CommandBlockUpdatePacket.class)
+            .registerPacket(ProtocolInfo.STRUCTURE_BLOCK_UPDATE_PACKET, StructureBlockUpdatePacket.class)
+            .registerPacket(ProtocolInfo.STRUCTURE_TEMPLATE_DATA_EXPORT_REQUEST, StructureTemplateDataRequestPacket.class)
+            .registerPacket(ProtocolInfo.STRUCTURE_TEMPLATE_DATA_EXPORT_RESPONSE, StructureTemplateDataResponsePacket.class)
             .registerPacket(ProtocolInfo.COMMAND_OUTPUT_PACKET, CommandOutputPacket.class)
             .registerPacket(ProtocolInfo.UPDATE_TRADE_PACKET, UpdateTradePacket.class)
             .registerPacket(ProtocolInfo.SET_DISPLAY_OBJECTIVE_PACKET, SetDisplayObjectivePacket.class)
@@ -1227,7 +1296,7 @@ public class Network {
             .registerPacket(ProtocolInfo.UPDATE_SOFT_ENUM_PACKET, UpdateSoftEnumPacket.class)
             .registerPacket(ProtocolInfo.NETWORK_CHUNK_PUBLISHER_UPDATE_PACKET, NetworkChunkPublisherUpdatePacket.class)
             .registerPacket(ProtocolInfo.AVAILABLE_ENTITY_IDENTIFIERS_PACKET, AvailableEntityIdentifiersPacket.class)
-            .registerPacket(ProtocolInfo.LEVEL_SOUND_EVENT_PACKET_V2, LevelSoundEventPacket.class)
+            .registerPacket(ProtocolInfo.LEVEL_SOUND_EVENT_PACKET_V2, LevelSoundEventPacketV2.class)
             .registerPacket(ProtocolInfo.SCRIPT_CUSTOM_EVENT_PACKET, ScriptCustomEventPacket.class)
             .registerPacket(ProtocolInfo.SCRIPT_MESSAGE_PACKET, ScriptMessagePacket.class)
             .registerPacket(ProtocolInfo.SPAWN_PARTICLE_EFFECT_PACKET, SpawnParticleEffectPacket.class)
@@ -1237,6 +1306,8 @@ public class Network {
             .registerPacket(ProtocolInfo.LECTERN_UPDATE_PACKET, LecternUpdatePacket.class)
             .registerPacket(ProtocolInfo.VIDEO_STREAM_CONNECT_PACKET, VideoStreamConnectPacket.class)
             .registerPacket(ProtocolInfo.CLIENT_CACHE_STATUS_PACKET, ClientCacheStatusPacket.class)
+            .registerPacket(ProtocolInfo.CLIENT_CACHE_BLOB_STATUS_PACKET, ClientCacheBlobStatusPacket.class)
+            .registerPacket(ProtocolInfo.CLIENT_CACHE_MISS_RESPONSE_PACKET, ClientCacheMissResponsePacket.class)
             .registerPacket(ProtocolInfo.MAP_CREATE_LOCKED_COPY_PACKET, MapCreateLockedCopyPacket.class)
             .registerPacket(ProtocolInfo.ON_SCREEN_TEXTURE_ANIMATION_PACKET, OnScreenTextureAnimationPacket.class)
             .registerPacket(ProtocolInfo.COMPLETED_USING_ITEM_PACKET, CompletedUsingItemPacket.class)
@@ -1299,6 +1370,7 @@ public class Network {
         this.packetPool137NetEase = this.packetPool137.toBuilder()
             .netEase(true)
             .registerPacket(ProtocolInfo.PY_RPC_PACKET, PyRpcPacket.class)
+            .registerPacket(ProtocolInfo.NETEASE_PACKET_STORE_BUY_SUCC, StoreBuySuccessPacket.class)
             .registerPacket(ProtocolInfo.NETEASE_JSON_PACKET, NeteaseJsonPacket.class)
             .registerPacket(ProtocolInfo.PACKET_CONFIRM_SKIN, ConfirmSkinPacket.class)
             .build();
@@ -1308,7 +1380,12 @@ public class Network {
             .minecraftVersion(ProtocolInfo.MINECRAFT_VERSION)
             .deregisterPacket(ProtocolInfo.PLAYER_INPUT_PACKET)
             .deregisterPacket(ProtocolInfo.RIDER_JUMP_PACKET)
+            .deregisterPacket(ProtocolInfo.SCRIPT_CUSTOM_EVENT_PACKET)
+            .deregisterPacket(ProtocolInfo.ITEM_FRAME_DROP_ITEM_PACKET)
+            .deregisterPacket(ProtocolInfo.FILTER_TEXT_PACKET)
             .registerPacket(ProtocolInfo.PLAYER_LOCATIONS_PACKET, PlayerLocationPacket.class)
+            // v844 packets (CB v898 registry carries 330/332)
+            .registerPacket(ProtocolInfo.CLIENTBOUND_DATA_STORE_PACKET, ClientboundDataStorePacket.class)
             // v924 packets
             .registerPacket(ProtocolInfo.CLIENTBOUND_DATA_DRIVEN_UI_SHOW_SCREEN_PACKET, ClientboundDataDrivenUIShowScreenPacket.class)
             .registerPacket(ProtocolInfo.CLIENTBOUND_DATA_DRIVEN_UI_CLOSE_SCREEN_PACKET, ClientboundDataDrivenUICloseScreenPacket.class)
@@ -1333,11 +1410,32 @@ public class Network {
             .registerPacket(ProtocolInfo.CLIENTBOUND_UPDATE_SOUND_DATA_PACKET, ClientboundUpdateSoundDataPacket.class)
             .registerPacket(ProtocolInfo.SEND_PARTY_DESTINATION_COOKIE_PACKET, SendPartyDestinationCookiePacket.class)
             .registerPacket(ProtocolInfo.PARTY_DESTINATION_COOKIE_RESPONSE_PACKET, PartyDestinationCookieResponsePacket.class)
+            // v2192 packets
+            .registerPacket(ProtocolInfo.SET_PLAYER_FURNACE_OPTIONS_PACKET, SetPlayerFurnaceOptionsPacket.class)
+            .registerPacket(ProtocolInfo.RECORD_STARTED_PACKET, RecordStartedPacket.class)
+            // v2225 packets
+            .registerPacket(ProtocolInfo.CLIENTBOUND_MATCHMAKING_STATE_PACKET, ClientboundMatchmakingStatePacket.class)
+            .registerPacket(ProtocolInfo.SERVERBOUND_STONECUTTER_SET_RECIPE_PACKET, ServerboundStonecutterSetRecipePacket.class)
+            .registerPacket(ProtocolInfo.CLIENTBOUND_STONECUTTER_SET_RECIPE_PACKET, ClientboundStonecutterSetRecipePacket.class)
+            .registerPacket(ProtocolInfo.SERVERBOUND_MATCHMAKING_CANCEL_PACKET, ServerboundMatchmakingCancelPacket.class)
+            .registerPacket(ProtocolInfo.SET_PASSENGER_OF_BLOCK_PACKET, SetPassengerOfBlockPacket.class)
+            .registerPacket(ProtocolInfo.SERVERBOUND_CURSOR_ITEM_DRAG_PACKET, ServerboundCursorItemDragPacket.class)
+            .registerPacket(ProtocolInfo.CLIENTBOUND_PLAY_AUDIO_CONTENT_PACKET, ClientboundPlayAudioContentPacket.class)
+            .registerPacket(ProtocolInfo.SERVERBOUND_REGISTER_AUDIO_CONTENT_PACKET, ServerboundRegisterAudioContentPacket.class)
+            // v2259 packets (1.26.70)
+            .registerPacket(ProtocolInfo.CHAT_PACKET, ChatPacket.class)
+            .registerPacket(ProtocolInfo.SERVERBOUND_REQUEST_ONLINE_MUSIC_PLAYBACK_PACKET, ServerboundRequestOnlineMusicPlaybackPacket.class)
+            .registerPacket(ProtocolInfo.CLIENTBOUND_ONLINE_MUSIC_PLAYBACK_RESPONSE_PACKET, ClientboundOnlineMusicPlaybackResponsePacket.class)
+            .registerPacket(ProtocolInfo.PLAYER_TOGGLE_ARMOR_VISIBILITY_REQUEST_PACKET, PlayerToggleArmorVisibilityRequestPacket.class)
+            .registerPacket(ProtocolInfo.CLIENTBOUND_MUSIC_PLAYBACK_FAILURE_PACKET, ClientboundMusicPlaybackFailurePacket.class)
+            .registerPacket(ProtocolInfo.VIRTUAL_CONTAINER_OPEN_PACKET, VirtualContainerOpenPacket.class)
+            .registerPacket(ProtocolInfo.VIRTUAL_CONTAINER_CLOSE_PACKET, VirtualContainerClosePacket.class)
             .build();
 
         this.packetPoolCurrentNetEase = this.packetPoolCurrent.toBuilder()
             .netEase(true)
             .registerPacket(ProtocolInfo.PY_RPC_PACKET, PyRpcPacket.class)
+            .registerPacket(ProtocolInfo.NETEASE_PACKET_STORE_BUY_SUCC, StoreBuySuccessPacket.class)
             .registerPacket(ProtocolInfo.NETEASE_JSON_PACKET, NeteaseJsonPacket.class)
             .registerPacket(ProtocolInfo.PACKET_CONFIRM_SKIN, ConfirmSkinPacket.class)
             .registerPacket(ProtocolInfo.PACKET_SYNC_SKIN, SyncSkinPacket.class)

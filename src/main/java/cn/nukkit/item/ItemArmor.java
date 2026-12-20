@@ -1,11 +1,8 @@
 package cn.nukkit.item;
 
 import cn.nukkit.Player;
-import cn.nukkit.block.Block;
 import cn.nukkit.item.trim.ItemTrimMaterialType;
 import cn.nukkit.item.trim.ItemTrimPatternType;
-import cn.nukkit.level.Level;
-import cn.nukkit.math.BlockFace;
 import cn.nukkit.math.Vector3;
 import cn.nukkit.nbt.tag.CompoundTag;
 import cn.nukkit.network.protocol.LevelSoundEventPacket;
@@ -24,6 +21,9 @@ abstract public class ItemArmor extends Item implements ItemDurable {
     public static final int TIER_DIAMOND = 6;
     public static final int TIER_NETHERITE = 7;
     public static final int TIER_OTHER = 8;
+
+    /** Resistance contributed by each worn piece of netherite armour. */
+    public static final double KNOCKBACK_RESISTANCE_PER_NETHERITE_PIECE = 0.1;
 
     public ItemArmor(int id) {
         super(id);
@@ -49,16 +49,6 @@ abstract public class ItemArmor extends Item implements ItemDurable {
     @Override
     public boolean isArmor() {
         return true;
-    }
-
-    @Override
-    public boolean canBeActivated() {
-        return true;
-    }
-
-    @Override
-    public boolean onActivate(Level level, Player player, Block block, Block target, BlockFace face, double fx, double fy, double fz) {
-        return this.equipArmor(player);
     }
 
     @Override
@@ -154,6 +144,11 @@ abstract public class ItemArmor extends Item implements ItemDurable {
         }
 
         return 0;
+    }
+
+    @Override
+    public double getKnockBackResistance() {
+        return this.getTier() == TIER_NETHERITE ? KNOCKBACK_RESISTANCE_PER_NETHERITE_PIECE : 0;
     }
 
     @Override

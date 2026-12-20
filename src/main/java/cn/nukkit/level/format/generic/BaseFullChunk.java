@@ -11,6 +11,7 @@ import cn.nukkit.blockentity.PersistentDataContainerBlockEntity;
 import cn.nukkit.entity.Entity;
 import cn.nukkit.level.ChunkManager;
 import cn.nukkit.level.Level;
+import cn.nukkit.level.format.EntityPresenceIndex;
 import cn.nukkit.level.format.FullChunk;
 import cn.nukkit.level.format.LevelProvider;
 import cn.nukkit.level.format.leveldb.serializer.EntityNbtAdapter;
@@ -25,11 +26,16 @@ import cn.nukkit.nbt.tag.Tag;
 import cn.nukkit.network.protocol.BatchPacket;
 import cn.nukkit.utils.collection.nb.Long2ObjectNonBlockingMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.ints.IntArrayFIFOQueue;
 import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
+import org.jetbrains.annotations.ApiStatus;
 
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 
 /**
  * @author MagicDroidX
@@ -37,11 +43,44 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public abstract class BaseFullChunk implements FullChunk, ChunkManager {
 
+    private static final AtomicLongFieldUpdater<BaseFullChunk> MODIFICATION_VERSION_UPDATER =
+            AtomicLongFieldUpdater.newUpdater(BaseFullChunk.class, "modificationVersion");
+
     protected Long2ObjectNonBlockingMap<Entity> entities;
+
+    private volatile PickupEntityIndex pickupEntityIndex;
+
+    private transient volatile WeakReference<BaseFullChunk> lookupReference;
 
     protected Long2ObjectNonBlockingMap<BlockEntity> tiles;
 
     protected Long2ObjectNonBlockingMap<BlockEntity> tileList;
+
+    /**
+     * 方块实体的 section 索引（key = 世界 section Y，((int) y) >> 4）：子区块序列化按段取用，
+     * 免去每个子区块全列扫描。懒构建缓存，增删经 {@link #blockEntityRevision} 失效；
+     * clone/转换路径直接 putAll 到全新 chunk，缓存为 null 会整体重建，无失同步步风险。
+     * <p>
+     * Section index of block entities (key = world section Y, ((int) y) >> 4): sub-chunk
+     * serialization reads one section instead of scanning the whole column. Lazily built
+     * and cached, invalidated on add/remove via {@link #blockEntityRevision}; clone and
+     * conversion paths putAll into fresh chunks whose null cache rebuilds wholly, so they
+     * cannot desynchronize.
+     */
+    private transient Int2ObjectOpenHashMap<List<BlockEntity>> blockEntitiesBySection;
+
+    /**
+     * 方块实体增删的失效版本号。写入方必须先完成全部 tiles 写入再自增——读到新 revision
+     * 的并发读者才能保证看到新数据（seqlock 先数据后版本；AtomicInteger 提供 volatile 发布）。
+     * <p>
+     * Invalidation version for block entity add/remove. Writers must finish all tiles
+     * writes before incrementing, so a concurrent reader that observes the new revision
+     * is guaranteed to see the new data (seqlock: data first, then version; the
+     * AtomicInteger provides volatile publication).
+     */
+    private final transient AtomicInteger blockEntityRevision = new AtomicInteger();
+
+    private transient int blockEntitiesBySectionRevision;
 
     /**
      * encoded as:
@@ -97,18 +136,54 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
     private long hash;
 
     protected AtomicLong changes = new AtomicLong();
+    private volatile long modificationVersion;
+    private static final ThreadLocal<Boolean> NATURAL_UPDATE = new ThreadLocal<>();
+    private volatile boolean structureProtected;
+    private volatile boolean structureLightPending;
+    private boolean structuresToResume;
+    private volatile Map<String, Long> pendingStructures = Map.of();
 
     protected boolean isInit;
 
     protected boolean lightPopulated;
 
+    /**
+     * 1.26.50 前保存的连接/角落位缺失，区块发送前需按邻居重算一次；随状态升级落盘自然清除。
+     * <p>
+     * Connection/corner bits predate 1.26.50 and must be recomputed from neighbours before the
+     * chunk is sent; clears naturally once the upgraded state is saved.
+     */
+    protected boolean needsLegacyConnectionFix;
+
+    /**
+     * 会话内已成功重算过连接/角落位（内存态，不落盘）：Anvil 每次进程启动只需重算一次，
+     * 避免每次区块请求都触发全量扫描。
+     * <p>
+     * Connections were successfully recomputed this process (in-memory only, never persisted):
+     * Anvil recomputes once per process start instead of a full scan on every chunk request.
+     */
+    protected boolean legacyConnectionsFixed;
+
     protected Map<GameVersion, BatchPacket> chunkPackets;
+
+    // 跨区块扫描时复用弱引用，避免线程缓存延长区块的生命周期。
+    // Reuse the reference across lookups without keeping chunks alive in thread-local caches.
+    final WeakReference<BaseFullChunk> lookupReference() {
+        WeakReference<BaseFullChunk> ref = lookupReference;
+        if (ref == null) {
+            ref = new WeakReference<>(this);
+            lookupReference = ref;
+        }
+        return ref;
+    }
 
     @Override
     public BaseFullChunk clone() {
+        if (this.entities != null) this.entityIndex();
         BaseFullChunk chunk;
         try {
             chunk = (BaseFullChunk) super.clone();
+            chunk.lookupReference = null;
         } catch (CloneNotSupportedException e) {
             return null;
         }
@@ -139,10 +214,33 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
         return chunk;
     }
 
+    /**
+     * 光照副本挂载时由 Level 从当前区块迁移实体，避免恢复快照中已离开的玩家或已移除的方块实体。
+     * <p>
+     * Level migrates live registrations at mount time. Discard snapshot references to departed
+     * players and removed block entities without mutating the source chunk.
+     */
+    public void detachRuntimeContainers() {
+        this.entities = null;
+        this.pickupEntityIndex = null;
+        this.tiles = null;
+        this.tileList = null;
+        this.blockEntitiesBySection = null;
+
+        if (this.unknownTiles != null) {
+            Long2ObjectNonBlockingMap<CompoundTag> unknownTiles = new Long2ObjectNonBlockingMap<>();
+            unknownTiles.putAll(this.unknownTiles);
+            this.unknownTiles = unknownTiles;
+        }
+
+        this.extraData = this.extraData == null ? null : new HashMap<>(this.extraData);
+    }
+
     protected BaseFullChunk cloneForChunkSending() {
         BaseFullChunk chunk;
         try {
             chunk = (BaseFullChunk)super.clone();
+            chunk.lookupReference = null;
         } catch (CloneNotSupportedException e) {
             return null;
         }
@@ -154,6 +252,7 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
         }
 
         chunk.entities = null;
+        chunk.pickupEntityIndex = null;
         chunk.tileList = null;
         chunk.NBTentities = null;
         chunk.NBTtiles = null;
@@ -194,9 +293,15 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
         return pk;
     }
 
+    /** Main-thread lifecycle query: native entity and block-entity initialization has completed. */
+    public boolean isInitialized() {
+        return this.isInit;
+    }
+
     @Override
     public void initChunk() {
-        if (this.getProvider() != null && !this.isInit) {
+        LevelProvider initProviderTemp = this.getProvider();
+        if (initProviderTemp != null && initProviderTemp.getLevel() != null && !this.isInit) {
             boolean changed = this.hasChanged();
             if (this.NBTentities != null) {
                 for (CompoundTag nbt : NBTentities) {
@@ -239,7 +344,13 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
                             changed = true;
                             continue;
                         }
-                        BlockEntity blockEntity = BlockEntity.createBlockEntity(nbt.getString("id").replaceFirst("BlockEntity", ""), this, nbt);
+                        String id = nbt.getString("id");
+                        int legacyNameIndex = id.indexOf("BlockEntity");
+                        if (legacyNameIndex >= 0) {
+                            // Strip only the first marker, including legacy embedded names.
+                            id = id.substring(0, legacyNameIndex) + id.substring(legacyNameIndex + "BlockEntity".length());
+                        }
+                        BlockEntity blockEntity = BlockEntity.createBlockEntity(id, this, nbt);
                         if (blockEntity == null) {
                             // Valid id and coordinates, but the tile type could not be built
                             // (unregistered/unknown type such as a modded or custom tile, or a
@@ -443,7 +554,8 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
 
     @Override
     public int getHeightMap(int x, int z) {
-        return this.heightMap[(z << 4) | x] + this.getProvider().getMinBlockY();
+        LevelProvider providerTemp = this.getProvider();
+        return this.heightMap[(z << 4) | x] + (providerTemp == null ? 0 : providerTemp.getMinBlockY());
     }
 
     @Override
@@ -451,7 +563,8 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
         //基岩版3d-data保存heightMap是以0为索引保存的，所以这里需要减去世界最小值，详情查看
         //Bedrock Edition 3d-data saves the height map start from index of 0, so need to subtract the world minimum height here, see for details:
         //https://github.com/bedrock-dev/bedrock-level/blob/main/src/include/data_3d.h#L115
-        this.heightMap[(z << 4) | x] = (short) (value - this.getProvider().getMinBlockY());
+        LevelProvider providerTemp = this.getProvider();
+        this.heightMap[(z << 4) | x] = (short) (value - (providerTemp == null ? 0 : providerTemp.getMinBlockY()));
         this.setChanged();
     }
 
@@ -514,6 +627,9 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
 
     @Override
     public void populateSkyLight() {
+        LevelProvider providerTemp = this.getProvider();
+        int minY = providerTemp == null ? 0 : providerTemp.getMinBlockY();
+        int maxY = providerTemp == null ? 255 : providerTemp.getMaxBlockY();
         // basic light calculation
         for (int z = 0; z < 16; ++z) {
             for (int x = 0; x < 16; ++x) { // iterating over all columns in chunk
@@ -522,7 +638,7 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
 
                 int y;
 
-                for (y = this.getProvider().getMaxBlockY(); y > top; --y) {
+                for (y = maxY; y > top; --y) {
                     // all the blocks above the top-most block are exposed to sun and
                     // thus have a skylight value of 15
                     this.setBlockSkyLight(x, y, z, 15);
@@ -532,7 +648,7 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
                 int nextDecrease = 0; // decrease that that will be applied starting with the next block
 
                 // Process from top-most block downward
-                for (y = top; y >= this.getProvider().getMinBlockY(); --y) {
+                for (y = top; y >= minY; --y) {
                     nextLight -= nextDecrease;
                     int light = nextLight; // this light value will be applied for this block. The following checks are all about the next blocks
 
@@ -557,7 +673,7 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
                         nextDecrease += 1; // skylight value decreases by one for each block under a block
                                            // that diffuses skylight. The block itself has a value of 15 (if it's a top-most block)
                     } else {
-                        nextDecrease -= Block.getBlockLightFilter(id); // blocks under a light filtering block will have a skylight value
+                        nextDecrease += Block.getBlockLightFilter(id); // blocks under a light filtering block will have a skylight value
                                                             // decreased by the lightFilter value of that block. The block itself
                                                             // has a value of 15 (if it's a top-most block)
                     }
@@ -569,51 +685,52 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
 
     @Override
     public void populateBlockLight() {
-        int minY = this.getProvider().getMinBlockY();
-        int maxY = this.getProvider().getMaxBlockY();
-
+        LevelProvider providerTemp = this.getProvider();
+        int minY = providerTemp == null ? 0 : providerTemp.getMinBlockY();
+        int maxY = providerTemp == null ? 255 : providerTemp.getMaxBlockY();
+        IntArrayFIFOQueue pending = new IntArrayFIFOQueue();
         for (int x = 0; x < 16; x++) {
             for (int z = 0; z < 16; z++) {
                 for (int y = minY; y <= maxY; y++) {
-                    int blockId = this.getBlockId(x, y, z);
-                    int lightLevel = Block.getBlockLight(blockId);
-                    if (lightLevel > 0) {
-                        this.setBlockLight(x, y, z, lightLevel);
+                    int emitted = Block.getBlockLight(this.getBlockId(x, y, z), this.getBlockData(x, y, z));
+                    if (emitted > 0) {
+                        this.setBlockLight(x, y, z, emitted);
+                    }
+                    if (this.getBlockLight(x, y, z) > 1) {
+                        pending.enqueue(((y - minY) << 8) | (z << 4) | x);
                     }
                 }
             }
         }
+        propagateBlockLight(pending, minY, maxY);
+    }
 
-        for (int x = 0; x < 16; x++) {
-            for (int z = 0; z < 16; z++) {
-                for (int y = minY; y <= maxY; y++) {
-                    int currentLight = this.getBlockLight(x, y, z);
-                    if (currentLight > 1) {
-                        // Propagate to neighbors within chunk
-                        propagateBlockLightToNeighbor(x - 1, y, z, currentLight, minY, maxY);
-                        propagateBlockLightToNeighbor(x + 1, y, z, currentLight, minY, maxY);
-                        propagateBlockLightToNeighbor(x, y - 1, z, currentLight, minY, maxY);
-                        propagateBlockLightToNeighbor(x, y + 1, z, currentLight, minY, maxY);
-                        propagateBlockLightToNeighbor(x, y, z - 1, currentLight, minY, maxY);
-                        propagateBlockLightToNeighbor(x, y, z + 1, currentLight, minY, maxY);
-                    }
-                }
-            }
+    /** Complete the within-chunk wave in every direction, retaining pre-existing boundary light. */
+    protected final void propagateBlockLight(IntArrayFIFOQueue pending, int minY, int maxY) {
+        while (!pending.isEmpty()) {
+            int node = pending.dequeueInt();
+            int x = node & 15;
+            int z = (node >>> 4) & 15;
+            int y = (node >>> 8) + minY;
+            int light = this.getBlockLight(x, y, z);
+            if (light <= 1) continue;
+            propagateBlockLightToNeighbor(x - 1, y, z, light, minY, maxY, pending);
+            propagateBlockLightToNeighbor(x + 1, y, z, light, minY, maxY, pending);
+            propagateBlockLightToNeighbor(x, y - 1, z, light, minY, maxY, pending);
+            propagateBlockLightToNeighbor(x, y + 1, z, light, minY, maxY, pending);
+            propagateBlockLightToNeighbor(x, y, z - 1, light, minY, maxY, pending);
+            propagateBlockLightToNeighbor(x, y, z + 1, light, minY, maxY, pending);
         }
     }
 
-    private void propagateBlockLightToNeighbor(int x, int y, int z, int sourceLight, int minY, int maxY) {
-        // Check bounds (only within chunk)
-        if (x < 0 || x >= 16 || z < 0 || z >= 16 || y < minY || y > maxY) {
-            return;
-        }
-
-        int blockId = this.getBlockId(x, y, z);
-        int lightFilter = Block.getBlockLightFilter(blockId);
-        int newLight = sourceLight - Math.max(1, lightFilter);
-
-        if (newLight > 0 && newLight > this.getBlockLight(x, y, z)) {
-            this.setBlockLight(x, y, z, newLight);
+    private void propagateBlockLightToNeighbor(int x, int y, int z, int sourceLight,
+                                               int minY, int maxY, IntArrayFIFOQueue pending) {
+        if (x < 0 || x >= 16 || z < 0 || z >= 16 || y < minY || y > maxY) return;
+        int filter = Block.getBlockLightFilter(this.getBlockId(x, y, z));
+        int light = sourceLight - Math.max(1, filter);
+        if (light > 0 && light > this.getBlockLight(x, y, z)) {
+            this.setBlockLight(x, y, z, light);
+            if (light > 1) pending.enqueue(((y - minY) << 8) | (z << 4) | x);
         }
     }
 
@@ -669,7 +786,7 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
         if (this.entities == null) {
             this.entities = new Long2ObjectNonBlockingMap<>();
         }
-        this.entities.put(entity.getId(), entity);
+        this.entityIndex().addEntity(entity);
         if (!(entity instanceof Player) && this.isInit) {
             this.setChanged();
         }
@@ -678,7 +795,7 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
     @Override
     public void removeEntity(Entity entity) {
         if (this.entities != null) {
-            this.entities.remove(entity.getId());
+            this.entityIndex().removeEntity(entity.getId());
             if (!(entity instanceof Player) && this.isInit) {
                 this.setChanged();
             }
@@ -703,6 +820,8 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
             existing.onReplacedWith(blockEntity);
             existing.close();
         }
+        // seqlock：须在全部 tiles 写入后自增 / seqlock: bump after all tiles writes
+        this.blockEntityRevision.incrementAndGet();
         if (this.isInit) {
             this.setChanged();
         }
@@ -711,18 +830,33 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
     @Override
     public void removeBlockEntity(BlockEntity blockEntity) {
         if (this.tiles != null) {
-            this.tiles.remove(blockEntity.getId());
-            int y = blockEntity.getFloorY() - this.getProvider().getMinBlockY();
-            int index = ((blockEntity.getFloorZ() & 0x0f) << 16) | ((blockEntity.getFloorX() & 0x0f) << 12) | y;
-            this.tileList.remove(index, blockEntity);
+            this.detachBlockEntity(blockEntity);
 
             if (!(blockEntity instanceof PersistentDataContainerBlockEntity) && blockEntity.hasPersistentDataContainer()) {
                 this.createPersistentBlockContainer(blockEntity, blockEntity.getPersistentDataContainer().getStorage());
             }
+        }
+    }
 
-            if (this.isInit) {
-                this.setChanged();
-            }
+    /**
+     * 只解除方块实体与区块的登记，不创建 PDC 替代实体、不关闭实体；区块迁移用。
+     * <p>
+     * Unregisters a block entity without creating a PDC replacement or closing it; used when a
+     * chunk is migrated to a new instance.
+     */
+    public void detachBlockEntity(BlockEntity blockEntity) {
+        if (this.tiles == null) {
+            return;
+        }
+        this.tiles.remove(blockEntity.getId());
+        int y = blockEntity.getFloorY() - this.getProvider().getMinBlockY();
+        int index = ((blockEntity.getFloorZ() & 0x0f) << 16) | ((blockEntity.getFloorX() & 0x0f) << 12) | y;
+        this.tileList.remove(index, blockEntity);
+
+        // seqlock：须在全部 tiles 写入后自增 / seqlock: bump after all tiles writes
+        this.blockEntityRevision.incrementAndGet();
+        if (this.isInit) {
+            this.setChanged();
         }
     }
 
@@ -734,12 +868,87 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
 
     @Override
     public Map<Long, Entity> getEntities() {
-        return entities == null ? Collections.emptyMap() : entities;
+        return entities == null ? Collections.emptyMap() : entityIndex();
+    }
+
+    /** Schedules resident entities in the chunk map's existing iteration order. */
+    public static void scheduleEntityUpdates(FullChunk chunk) {
+        Map<Long, Entity> entities = chunk.getEntities();
+        if (entities instanceof PickupEntityIndex indexed) {
+            indexed.scheduleUpdates();
+        } else if (!(entities instanceof EntityPresenceIndex indexed) || indexed.hasAnyEntities()) {
+            for (Entity entity : entities.values()) {
+                entity.scheduleUpdate();
+            }
+        }
+    }
+
+    /** Returns a read-only iterator for native entity maps, or null for alternate maps. */
+    public static Iterator<Entity> nativeEntityScanIterator(Map<Long, Entity> entities) {
+        return entities instanceof PickupEntityIndex index ? index.readOnlyNativeIterator() : null;
+    }
+
+    /**
+     * 调用方仍需在遍历时检查骑乘类型和实体状态。
+     * <p>
+     * Callers must still check rideability and live entity state during traversal.
+     */
+    @ApiStatus.Internal
+    public static Iterator<Entity> rideableCandidates(Map<Long, Entity> entities) {
+        if (entities instanceof PickupEntityIndex index) return index.rideableCandidates();
+        if (entities instanceof EntityPresenceIndex index && !index.hasRideableEntities()) {
+            return Collections.emptyIterator();
+        }
+        return entities.values().iterator();
+    }
+
+    private PickupEntityIndex entityIndex() {
+        PickupEntityIndex index = this.pickupEntityIndex;
+        if (index != null && index.backing() == this.entities) return index;
+        synchronized (this) {
+            // Conversion and chunk sending can replace the backing map. A live clone shares both.
+            if (this.pickupEntityIndex == null || this.pickupEntityIndex.backing() != this.entities) {
+                this.pickupEntityIndex = new PickupEntityIndex(this.entities);
+            }
+            return this.pickupEntityIndex;
+        }
+    }
+
+    @Override
+    public boolean hasPickupEntities(boolean itemsOnly) {
+        return this.entities != null && this.entityIndex().hasPickupEntities(itemsOnly);
     }
 
     @Override
     public Map<Long, BlockEntity> getBlockEntities() {
         return tiles == null ? Collections.emptyMap() : tiles;
+    }
+
+    /**
+     * 取某世界 section 内的方块实体（子区块序列化用），无则返回空列表。section 索引懒
+     * 构建并缓存，增删方块实体后自动重建；revision 在遍历前捕获，并发新增至多延后到
+     * 下一次重建可见。
+     * <p>
+     * Block entities of one world section (sub-chunk serialization); empty list when
+     * none. The section index is lazily built and cached, rebuilt after any
+     * add/remove; the revision is captured before iterating, so a concurrent add is
+     * at worst deferred to the next rebuild.
+     */
+    public List<BlockEntity> getBlockEntitiesOfSection(int worldSectionY) {
+        if (this.tiles == null || this.tiles.isEmpty()) {
+            return Collections.emptyList();
+        }
+        int revision = this.blockEntityRevision.get();
+        if (this.blockEntitiesBySection == null || this.blockEntitiesBySectionRevision != revision) {
+            Int2ObjectOpenHashMap<List<BlockEntity>> index = new Int2ObjectOpenHashMap<>();
+            for (BlockEntity blockEntity : this.tiles.values()) {
+                index.computeIfAbsent((int) blockEntity.y >> 4, k -> new ArrayList<>()).add(blockEntity);
+            }
+            this.blockEntitiesBySection = index;
+            this.blockEntitiesBySectionRevision = revision;
+        }
+        List<BlockEntity> list = this.blockEntitiesBySection.get(worldSectionY);
+        return list == null ? Collections.emptyList() : list;
     }
 
     /**
@@ -914,6 +1123,95 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
         return changes.get();
     }
 
+    // 邻区装饰、流体和连接位更新都会改写已填充区块，不能算作玩家编辑。
+    // Neighbour decoration, fluids and connection fixes can change populated terrain without a player edit.
+    public static void runNaturalUpdate(Runnable action) {
+        if (NATURAL_UPDATE.get() != null) {
+            action.run();
+            return;
+        }
+        NATURAL_UPDATE.set(true);
+        try {
+            action.run();
+        } finally {
+            NATURAL_UPDATE.remove();
+        }
+    }
+
+    protected final boolean shouldRecordBlockEdit() {
+        return !this.structureProtected && this.isPopulated() && NATURAL_UPDATE.get() == null;
+    }
+
+    protected final void recordBlockEdit() {
+        if (this.shouldRecordBlockEdit()) {
+            this.structureProtected = true;
+            this.setChanged();
+        }
+    }
+
+    public boolean isStructureProtected() {
+        return this.structureProtected;
+    }
+
+    public boolean isStructureLightPending() {
+        return this.structureLightPending;
+    }
+
+    public void setStructureLightPending(boolean pending) {
+        this.structureLightPending = pending;
+        this.setChanged();
+    }
+
+    public Map<String, Long> getPendingStructures() {
+        return this.pendingStructures;
+    }
+
+    public void addPendingStructure(String name, long randomState) {
+        Map<String, Long> starts = new HashMap<>(this.pendingStructures);
+        starts.put(name, randomState);
+        this.pendingStructures = Map.copyOf(starts);
+        this.setChanged();
+    }
+
+    public void removePendingStructure(String name) {
+        Map<String, Long> starts = new HashMap<>(this.pendingStructures);
+        if (starts.remove(name) != null) {
+            this.pendingStructures = Map.copyOf(starts);
+            this.setChanged();
+        }
+    }
+
+    public CompoundTag saveStructureState() {
+        CompoundTag starts = new CompoundTag();
+        this.pendingStructures.forEach(starts::putLong);
+        CompoundTag state = new CompoundTag().putBoolean("Protected", this.structureProtected).putCompound("Starts", starts);
+        if (this.structureLightPending) state.putBoolean("Relight", true);
+        return state;
+    }
+
+    public void loadStructureState(CompoundTag data) {
+        // 旧存档没有编辑记录，已填充的区块按有人使用过处理。
+        // Older saves lack edit history. Treat populated chunks as previously used.
+        this.structureProtected = data.getBoolean("Protected", this.isPopulated());
+        this.structureLightPending = data.getBoolean("Relight");
+        CompoundTag starts = data.getCompound("Starts");
+        Map<String, Long> pending = new HashMap<>();
+        starts.getTags().keySet().forEach(name -> pending.put(name, starts.getLong(name)));
+        this.pendingStructures = Map.copyOf(pending);
+        this.structuresToResume = this.isPopulated() && (this.structureLightPending || !pending.isEmpty());
+    }
+
+    public boolean takeStructureResumeRequest() {
+        if (!this.structuresToResume) return false;
+        this.structuresToResume = false;
+        return true;
+    }
+
+    /** 不随存盘清零的修改版本。<p>Modification version that is not reset by saving. */
+    public long getModificationVersion() {
+        return this.modificationVersion;
+    }
+
     @Override
     public boolean hasChanged() {
         return this.changes.get() != 0;
@@ -922,6 +1220,7 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
     @Override
     public void setChanged() {
         this.changes.incrementAndGet();
+        MODIFICATION_VERSION_UPDATER.incrementAndGet(this);
         chunkPackets = null;
     }
 
@@ -964,6 +1263,22 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
     public void setLightPopulated(boolean value) {
         this.lightPopulated = value;
         this.setChanged();
+    }
+
+    public boolean isNeedsLegacyConnectionFix() {
+        return this.needsLegacyConnectionFix;
+    }
+
+    public void setNeedsLegacyConnectionFix(boolean value) {
+        this.needsLegacyConnectionFix = value;
+    }
+
+    public boolean isLegacyConnectionsFixed() {
+        return this.legacyConnectionsFixed;
+    }
+
+    public void setLegacyConnectionsFixed(boolean value) {
+        this.legacyConnectionsFixed = value;
     }
 
     @Override
@@ -1036,7 +1351,7 @@ public abstract class BaseFullChunk implements FullChunk, ChunkManager {
     @Override
     public int getBlockDataAt(int x, int y, int z, int layer) {
         if (x >> 4 == this.x && z >> 4 == this.z) {
-            return getBlockIdAt(x & 15, y, z & 15, layer);
+            return getBlockData(x & 15, y, z & 15, layer);
         }
         return 0;
     }

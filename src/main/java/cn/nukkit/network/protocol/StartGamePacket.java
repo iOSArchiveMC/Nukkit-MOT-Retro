@@ -13,16 +13,19 @@ import cn.nukkit.network.protocol.types.AuthoritativeMovementMode;
 import cn.nukkit.network.protocol.types.ExperimentData;
 import cn.nukkit.network.protocol.types.NetworkPermissions;
 import cn.nukkit.utils.Binary;
+import cn.nukkit.utils.BinaryStream;
 import cn.nukkit.utils.Utils;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import lombok.ToString;
+import lombok.Value;
 import lombok.extern.log4j.Log4j2;
+import org.cloudburstmc.nbt.NBTInputStream;
+import org.cloudburstmc.nbt.NbtMap;
+import org.cloudburstmc.nbt.NbtUtils;
 
 import java.io.IOException;
 import java.nio.ByteOrder;
-import java.util.Collection;
-import java.util.List;
-import java.util.UUID;
+import java.util.*;
 
 @Log4j2
 @ToString
@@ -38,8 +41,58 @@ public class StartGamePacket extends DataPacket {
 
     private static final byte[] EMPTY_UUID;
 
+    /**
+     * v2192 起 vanilla 数据驱动方块属性需随 StartGame 下发（data_driven_blocks_2193.nbt，BDS 抓包快照，
+     * 2192 预览与 2193 正式共用同一份数据，按正式版号归档）。必须以 NBT 原格式存储：布尔字段是
+     * TAG_Byte、秒数是 TAG_Float，若从 JSON 重建（Int/Double）会改变 NBT 字节布局，客户端按字节读
+     * 属性流时错位，double slab 的 is_double 丢失导致渲染成半块。
+     * <p>
+     * Since v2192 the vanilla data-driven block properties must be sent in StartGame
+     * (data_driven_blocks_2193.nbt, a BDS capture shared by the 2192 preview and the 2193 stable
+     * release, archived under the stable number). The NBT must be kept verbatim: boolean fields
+     * are TAG_Byte and destroy-time values TAG_Float; rebuilding from JSON (Int/Double) shifts
+     * the NBT byte layout, so the client misreads the property stream and double slabs lose
+     * is_double, rendering as half blocks.
+     * <p>
+     * Adapted from NukkitPetteriM1Edition (<a href="https://github.com/PetteriM1/NukkitPetteriM1Edition">Nukkit PM1E</a>)
+     */
+    private static final BlockPropertySet VANILLA_BLOCK_PROPERTIES_2193;
+
+    private static final BlockPropertySet VANILLA_BLOCK_PROPERTIES_2259;
+
+    @Value
+    private static class BlockPropertyData {
+        String name;
+        NbtMap properties;
+    }
+
+    private record BlockPropertySet(List<Map.Entry<String, NbtMap>> entries, byte[] bytes) {
+    }
+
+    private static BlockPropertySet loadBlockProperties(String resource) {
+        try (NBTInputStream reader = NbtUtils.createGZIPReader(
+                Objects.requireNonNull(StartGamePacket.class.getClassLoader().getResourceAsStream(resource),
+                        resource + " is missing"))) {
+            NbtMap properties = (NbtMap) reader.readTag();
+            List<Map.Entry<String, NbtMap>> entries = new ObjectArrayList<>(properties.size());
+            for (Map.Entry<String, Object> entry : properties.entrySet()) {
+                entries.add(Map.entry(entry.getKey(), (NbtMap) entry.getValue()));
+            }
+            BinaryStream compiled = new BinaryStream();
+            for (Map.Entry<String, NbtMap> entry : entries) {
+                compiled.putString(entry.getKey());
+                compiled.putNbtTag(entry.getValue());
+            }
+            return new BlockPropertySet(entries, compiled.getBuffer());
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
     static {
         EMPTY_UUID = Binary.writeUUID(new UUID(0, 0));
+        VANILLA_BLOCK_PROPERTIES_2193 = loadBlockProperties("data_driven_blocks_2193.nbt");
+        VANILLA_BLOCK_PROPERTIES_2259 = loadBlockProperties("data_driven_blocks_2259.nbt");
     }
 
     @Override
@@ -320,6 +373,9 @@ public class StartGamePacket extends DataPacket {
                 this.putBoolean(this.createdInEditor);
                 this.putBoolean(this.exportedFromEditor);
             }
+            if (protocol >= ProtocolInfo.v1_26_60) {
+                this.putByte((byte) 0); // EditorLevelMigrationVersion.LEGACY
+            }
         }
         this.putVarInt(this.dayCycleStopTime);
         if (protocol >= 388) {
@@ -470,7 +526,33 @@ public class StartGamePacket extends DataPacket {
             this.putVarInt(this.enchantmentSeed);
         }
         if (protocol > ProtocolInfo.v1_5_0) {
-            if (protocol >= ProtocolInfo.v1_16_100) {
+            if (protocol >= ProtocolInfo.v1_26_50_27) {
+                BlockPropertySet vanillaBlockProperties = protocol >= ProtocolInfo.v1_26_70
+                        ? VANILLA_BLOCK_PROPERTIES_2259
+                        : VANILLA_BLOCK_PROPERTIES_2193;
+                boolean hasCustomBlocks = this.blockDefinitions != null && !this.blockDefinitions.isEmpty();
+                this.putUnsignedVarInt(vanillaBlockProperties.entries().size() + (hasCustomBlocks ? this.blockDefinitions.size() : 0));
+                if (this.getClass() == StartGamePacket.class) {
+                    this.put(vanillaBlockProperties.bytes());
+                } else {
+                    // Packet subclasses retain their existing virtual string/NBT writer hooks.
+                    for (Map.Entry<String, NbtMap> entry : vanillaBlockProperties.entries()) {
+                        this.putString(entry.getKey());
+                        this.putNbtTag(entry.getValue());
+                    }
+                }
+                if (hasCustomBlocks) {
+                    for (CustomBlockDefinition definition : this.blockDefinitions) {
+                        this.putString(definition.identifier());
+                        try {
+                            CompoundTag serializedNbt = CustomBlockDefinitionSerializer.serialize(definition.nbt(), protocol);
+                            this.put(NBTIO.write(serializedNbt, ByteOrder.LITTLE_ENDIAN, true));
+                        } catch (Exception e) {
+                            log.error("Error while encoding NBT data of CustomBlockDefinition", e);
+                        }
+                    }
+                }
+            } else if (protocol >= ProtocolInfo.v1_16_100) {
                 if (this.blockDefinitions != null && !this.blockDefinitions.isEmpty()) {
                     this.putUnsignedVarInt(this.blockDefinitions.size());
                     for (CustomBlockDefinition definition : this.blockDefinitions) {

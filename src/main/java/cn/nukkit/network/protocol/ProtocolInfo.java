@@ -135,8 +135,12 @@ public interface ProtocolInfo {
     int v1_26_30 = 1001;
     int v1_26_40 = 2168;
     int v1_26_45 = 2169;
+    int v1_26_50_27 = 2192;
+    int v1_26_50 = 2193;
+    int v1_26_60 = 2225;
+    int v1_26_70 = 2259;
 
-    int CURRENT_PROTOCOL = Utils.dynamic(v1_26_45);
+    int CURRENT_PROTOCOL = Utils.dynamic(v1_26_70);
 
     List<Integer> SUPPORTED_PROTOCOLS = Ints.asList(
         v_0_10_0, v_0_11_0, v_0_12_1, v_0_13_2, v_0_14_1, v_0_14_3, v_0_15_10, v_0_16_0,v_0_16_1,v_1_0_0,
@@ -148,7 +152,7 @@ public interface ProtocolInfo {
         v1_19_80, v1_20_0_23, v1_20_0, v1_20_10_21, v1_20_10, v1_20_30_24, v1_20_30, v1_20_40, v1_20_50, v1_20_60, v1_20_70, v1_20_80,
         v1_21_0, v1_21_2, v1_21_20, v1_21_30, v1_21_40, v1_21_50_26, v1_21_50, v1_21_60, v1_21_70_24, v1_21_70, v1_21_80, v1_21_90, v1_21_93,
         v1_21_100, v1_21_110_26, v1_21_111, v1_21_120, v1_21_124, v1_21_130_28, v1_21_130, v1_26_0, v1_26_10, v1_26_20_26, v1_26_20, v1_26_30,
-        v1_26_40, v1_26_45
+        v1_26_40, v1_26_45, v1_26_50_27, v1_26_50, v1_26_60, v1_26_70
     );
 
     String MINECRAFT_VERSION_NETWORK = Utils.getVersionByProtocol(CURRENT_PROTOCOL);
@@ -351,6 +355,11 @@ public interface ProtocolInfo {
 
     @OnlyNetEase
     int PY_RPC_PACKET = 200;
+    /**
+     * NetEase store purchase-success notification (standalone empty packet)
+     */
+    @OnlyNetEase
+    int NETEASE_PACKET_STORE_BUY_SUCC = 202;
     @OnlyNetEase
     int NETEASE_JSON_PACKET = 203;
     @OnlyNetEase
@@ -532,6 +541,74 @@ public interface ProtocolInfo {
      * @since v1001
      */
     int PARTY_DESTINATION_COOKIE_RESPONSE_PACKET = 350;
+    /**
+     * @since v2192
+     */
+    int SET_PLAYER_FURNACE_OPTIONS_PACKET = 351;
+    /**
+     * @since v2192
+     */
+    int RECORD_STARTED_PACKET = 352;
+    /**
+     * @since v2225
+     */
+    int CLIENTBOUND_MATCHMAKING_STATE_PACKET = 353;
+    /**
+     * @since v2225
+     */
+    int SERVERBOUND_STONECUTTER_SET_RECIPE_PACKET = 354;
+    /**
+     * @since v2225
+     */
+    int CLIENTBOUND_STONECUTTER_SET_RECIPE_PACKET = 355;
+    /**
+     * @since v2225
+     */
+    int SERVERBOUND_MATCHMAKING_CANCEL_PACKET = 356;
+    /**
+     * @since v2225
+     */
+    int SET_PASSENGER_OF_BLOCK_PACKET = 357;
+    /**
+     * @since v2225
+     */
+    int SERVERBOUND_CURSOR_ITEM_DRAG_PACKET = 358;
+    /**
+     * @since v2225
+     */
+    int CLIENTBOUND_PLAY_AUDIO_CONTENT_PACKET = 359;
+    /**
+     * @since v2225
+     */
+    int SERVERBOUND_REGISTER_AUDIO_CONTENT_PACKET = 360;
+    /**
+     * @since v2235 1.26.70.20
+     */
+    int CHAT_PACKET = 361;
+    /**
+     * @since v2238 1.26.70.21
+     */
+    int SERVERBOUND_REQUEST_ONLINE_MUSIC_PLAYBACK_PACKET = 362;
+    /**
+     * @since v2238 1.26.70.21
+     */
+    int CLIENTBOUND_ONLINE_MUSIC_PLAYBACK_RESPONSE_PACKET = 363;
+    /**
+     * @since v2250 1.26.70.23
+     */
+    int PLAYER_TOGGLE_ARMOR_VISIBILITY_REQUEST_PACKET = 364;
+    /**
+     * @since v2250 1.26.70.23
+     */
+    int CLIENTBOUND_MUSIC_PLAYBACK_FAILURE_PACKET = 365;
+    /**
+     * @since v2250 1.26.70.23
+     */
+    int VIRTUAL_CONTAINER_OPEN_PACKET = 366;
+    /**
+     * @since v2250 1.26.70.23
+     */
+    int VIRTUAL_CONTAINER_CLOSE_PACKET = 367;
 
     static int toNewProtocolID(byte oldProtocolID) {
         return oldProtocolID & 0xff;
@@ -855,6 +932,8 @@ public interface ProtocolInfo {
         .build();
 
     ImmutableMap<Integer, ImmutableMap<Class<? extends DataPacket>, Byte>> oldProtocolInfo = ImmutableMap.<Integer, ImmutableMap<Class<? extends DataPacket>, Byte>>builder()
+        .put(v_0_8_1, ProtocolInfo.ProtocolInfo18)
+        .put(v_0_9_0, ProtocolInfo.ProtocolInfo18)
         .put(v_0_9_5, ProtocolInfo.ProtocolInfo18)
         .put(v_0_10_0, ProtocolInfo.ProtocolInfo18)
         .put(v_0_11_0, ProtocolInfo.ProtocolInfo27)

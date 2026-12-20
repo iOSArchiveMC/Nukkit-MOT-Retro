@@ -1,5 +1,6 @@
 package cn.nukkit.item;
 
+import cn.nukkit.GameVersion;
 import cn.nukkit.Player;
 import cn.nukkit.block.Block;
 import cn.nukkit.entity.BaseEntity;
@@ -14,6 +15,7 @@ import cn.nukkit.nbt.tag.CompoundTag;
 import cn.nukkit.nbt.tag.ListTag;
 import cn.nukkit.nbt.tag.Tag;
 import cn.nukkit.network.protocol.LevelSoundEventPacket;
+import cn.nukkit.network.protocol.ProtocolInfo;
 import cn.nukkit.utils.DyeColor;
 
 import javax.annotation.Nullable;
@@ -24,6 +26,12 @@ import java.util.List;
  * @author CreeperFace
  */
 public class ItemFirework extends Item {
+
+    private static final ThreadLocal<GroundLaunch> GROUND_LAUNCH = new ThreadLocal<>();
+
+    private record GroundLaunch(ItemFirework item, Entity shooter) {
+    }
+
     private static final double PLAYER_LEASH_SCAN_RANGE = 16;
 
     public ItemFirework() {
@@ -52,6 +60,11 @@ public class ItemFirework extends Item {
     }
 
     @Override
+    public boolean isSupportedOn(GameVersion protocolId) {
+        return protocolId.getProtocol() >= ProtocolInfo.v1_2_0;
+    }
+
+    @Override
     public boolean canBeActivated() {
         return true;
     }
@@ -59,7 +72,18 @@ public class ItemFirework extends Item {
     @Override
     public boolean onActivate(Level level, Player player, Block block, Block target, BlockFace face, double fx, double fy, double fz) {
         if (block.canPassThrough()) {
-            this.spawnFirework(level, block);
+            GroundLaunch previous = GROUND_LAUNCH.get();
+            GROUND_LAUNCH.set(new GroundLaunch(this, player));
+            try {
+                // Retain both original virtual hooks before the shooter-aware overload.
+                this.spawnFirework(level, block);
+            } finally {
+                if (previous == null) {
+                    GROUND_LAUNCH.remove();
+                } else {
+                    GROUND_LAUNCH.set(previous);
+                }
+            }
 
             if (!player.isCreative()) {
                 player.getInventory().decreaseCount(player.getInventory().getHeldItemIndex());
@@ -144,7 +168,9 @@ public class ItemFirework extends Item {
     }
 
     public EntityFirework spawnFirework(Level level, Vector3 pos, @Nullable Vector3 motion) {
-        return spawnFirework(level, pos, motion, null);
+        GroundLaunch launch = GROUND_LAUNCH.get();
+        Entity shooter = launch != null && launch.item() == this ? launch.shooter() : null;
+        return spawnFirework(level, pos, motion, shooter);
     }
 
     public EntityFirework spawnFirework(Level level, Vector3 pos, @Nullable Vector3 motion, @Nullable Entity shootingEntity) {

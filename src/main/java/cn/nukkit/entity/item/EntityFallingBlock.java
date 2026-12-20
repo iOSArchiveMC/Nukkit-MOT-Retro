@@ -17,6 +17,7 @@ import cn.nukkit.level.GameRule;
 import cn.nukkit.level.GlobalBlockPalette;
 import cn.nukkit.level.Level;
 import cn.nukkit.level.format.FullChunk;
+import cn.nukkit.level.format.generic.BaseFullChunk;
 import cn.nukkit.level.particle.DestroyBlockParticle;
 import cn.nukkit.math.AxisAlignedBB;
 import cn.nukkit.math.Vector3;
@@ -221,14 +222,14 @@ public class EntityFallingBlock extends Entity {
                         EntityBlockChangeEvent event = new EntityBlockChangeEvent(this, landingBlock, Block.get(Block.SNOW_LAYER, 0x7));
                         this.server.getPluginManager().callEvent(event);
                         if (!event.isCancelled()) {
-                            this.level.setBlock(landingBlock, event.getTo(), true);
+                            settleBlock(landingBlock, event.getTo());
                             Vector3 abovePos = landingBlock.up();
                             Block aboveBlock = this.level.getBlock(abovePos);
                             if (aboveBlock.getId() == Block.AIR) {
                                 EntityBlockChangeEvent event2 = new EntityBlockChangeEvent(this, aboveBlock, Block.get(Block.SNOW_LAYER, mergedHeight - 9)); // -8-1
                                 this.server.getPluginManager().callEvent(event2);
                                 if (!event2.isCancelled()) {
-                                    this.level.setBlock(abovePos, event2.getTo(), true);
+                                    settleBlock(abovePos, event2.getTo());
                                 }
                             }
                         }
@@ -236,7 +237,7 @@ public class EntityFallingBlock extends Entity {
                         EntityBlockChangeEvent event = new EntityBlockChangeEvent(this, landingBlock, Block.get(Block.SNOW_LAYER, mergedHeight - 1));
                         this.server.getPluginManager().callEvent(event);
                         if (!event.isCancelled()) {
-                            this.level.setBlock(landingBlock, event.getTo(), true);
+                            settleBlock(landingBlock, event.getTo());
                         }
                     }
                 } else if (shouldDropOnLanding(landingBlock, this.getBlock())) {
@@ -247,19 +248,24 @@ public class EntityFallingBlock extends Entity {
                     EntityBlockChangeEvent event = new EntityBlockChangeEvent(this, landingBlock, Block.get(blockId, damage));
                     this.server.getPluginManager().callEvent(event);
                     if (!event.isCancelled()) {
-                        this.level.setBlock(landingBlock, event.getTo(), true, true);
-                        this.level.scheduleUpdate(this.level.getBlock(landingBlock), 1);
+                        Block settledBlock = event.getTo();
+                        if (settledBlock.getId() == BlockID.POINTED_DRIPSTONE) {
+                            settledBlock.position(landingBlock);
+                            if (this.level.getGameRules().getBoolean(GameRule.DO_ENTITY_DROPS)) {
+                                this.level.dropItem(this, settledBlock.toItem());
+                            }
+                        } else {
+                            settleBlock(landingBlock, settledBlock);
+                            this.level.scheduleUpdate(this.level.getBlock(landingBlock), 1);
+                        }
 
-                        // Relocate overlapping falling blocks upward to avoid repeated landing in the same position
+                        // Keep other falling blocks at their physical positions; occupied cells emit an item.
                         AxisAlignedBB bb = this.getBoundingBox();
                         bb.setMaxY(bb.getMaxY() + 0.021); //实体高度为0.98，这里增加一点防止误判
-                        resolveOverlappingFallingBlocks(CollisionHelper.getCollidingEntities(this.level, bb), landingBlock.y);
 
                         if (event.getTo().getId() == Item.ANVIL || blockId == Item.POINTED_DRIPSTONE) {
                             if (blockId == Item.ANVIL) {
                                 this.getLevel().addLevelEvent(this, LevelEventPacket.EVENT_SOUND_ANVIL_FALL);
-                            } else {
-                                this.getLevel().dropItem(this, Block.get(blockId, event.getTo().getDamage()).toItem());
                             }
 
                             List<Entity> e = CollisionHelper.getCollidingEntities(this.level, this.getBoundingBox(), this);
@@ -278,6 +284,10 @@ public class EntityFallingBlock extends Entity {
         }
 
         return hasUpdate || !this.onGround || Math.abs(motionX) > 0.00001 || Math.abs(motionY) > 0.00001 || Math.abs(motionZ) > 0.00001;
+    }
+
+    private void settleBlock(Vector3 position, Block block) {
+        BaseFullChunk.runNaturalUpdate(() -> this.level.setBlock(position, block, true, true));
     }
 
     public int getBlock() {

@@ -17,6 +17,8 @@ public final class BlockTypes {
     private static final BitSet FENCE_GATES = new BitSet(MAX_BLOCK_ID);
     private static final BitSet TRAPDOORS = new BitSet(MAX_BLOCK_ID);
     private static final BitSet DOORS = new BitSet(MAX_BLOCK_ID);
+    private static final BitSet WALLS = new BitSet(MAX_BLOCK_ID);
+    private static final BitSet THIN = new BitSet(MAX_BLOCK_ID);
 
     private static final short[] SLAB_IDS = {
             BlockID.SLAB,
@@ -50,7 +52,40 @@ public final class BlockTypes {
             BlockID.POLISHED_TUFF_SLAB,
             BlockID.TUFF_BRICK_SLAB,
             BlockID.PALE_OAK_SLAB,
-            BlockID.RESIN_BRICK_SLAB
+            BlockID.RESIN_BRICK_SLAB,
+            BlockID.POPLAR_SLAB,
+            BlockID.WHITE_WOOL_SLAB,
+            BlockID.LIGHT_GRAY_WOOL_SLAB,
+            BlockID.GRAY_WOOL_SLAB,
+            BlockID.BLACK_WOOL_SLAB,
+            BlockID.BROWN_WOOL_SLAB,
+            BlockID.RED_WOOL_SLAB,
+            BlockID.ORANGE_WOOL_SLAB,
+            BlockID.YELLOW_WOOL_SLAB,
+            BlockID.LIME_WOOL_SLAB,
+            BlockID.GREEN_WOOL_SLAB,
+            BlockID.CYAN_WOOL_SLAB,
+            BlockID.LIGHT_BLUE_WOOL_SLAB,
+            BlockID.BLUE_WOOL_SLAB,
+            BlockID.PURPLE_WOOL_SLAB,
+            BlockID.MAGENTA_WOOL_SLAB,
+            BlockID.PINK_WOOL_SLAB,
+            BlockID.WHITE_CONCRETE_SLAB,
+            BlockID.LIGHT_GRAY_CONCRETE_SLAB,
+            BlockID.GRAY_CONCRETE_SLAB,
+            BlockID.BLACK_CONCRETE_SLAB,
+            BlockID.BROWN_CONCRETE_SLAB,
+            BlockID.RED_CONCRETE_SLAB,
+            BlockID.ORANGE_CONCRETE_SLAB,
+            BlockID.YELLOW_CONCRETE_SLAB,
+            BlockID.LIME_CONCRETE_SLAB,
+            BlockID.GREEN_CONCRETE_SLAB,
+            BlockID.CYAN_CONCRETE_SLAB,
+            BlockID.LIGHT_BLUE_CONCRETE_SLAB,
+            BlockID.BLUE_CONCRETE_SLAB,
+            BlockID.PURPLE_CONCRETE_SLAB,
+            BlockID.MAGENTA_CONCRETE_SLAB,
+            BlockID.PINK_CONCRETE_SLAB
     };
 
     private static final short[] STAIRS_IDS = {
@@ -109,7 +144,53 @@ public final class BlockTypes {
             BlockID.POLISHED_TUFF_STAIRS,
             BlockID.TUFF_BRICK_STAIRS,
             BlockID.PALE_OAK_STAIRS,
-            BlockID.RESIN_BRICK_STAIRS
+            BlockID.RESIN_BRICK_STAIRS,
+            BlockID.POPLAR_STAIRS,
+            BlockID.WHITE_WOOL_STAIRS,
+            BlockID.LIGHT_GRAY_WOOL_STAIRS,
+            BlockID.GRAY_WOOL_STAIRS,
+            BlockID.BLACK_WOOL_STAIRS,
+            BlockID.BROWN_WOOL_STAIRS,
+            BlockID.RED_WOOL_STAIRS,
+            BlockID.ORANGE_WOOL_STAIRS,
+            BlockID.YELLOW_WOOL_STAIRS,
+            BlockID.LIME_WOOL_STAIRS,
+            BlockID.GREEN_WOOL_STAIRS,
+            BlockID.CYAN_WOOL_STAIRS,
+            BlockID.LIGHT_BLUE_WOOL_STAIRS,
+            BlockID.BLUE_WOOL_STAIRS,
+            BlockID.PURPLE_WOOL_STAIRS,
+            BlockID.MAGENTA_WOOL_STAIRS,
+            BlockID.PINK_WOOL_STAIRS,
+            BlockID.WHITE_CONCRETE_STAIRS,
+            BlockID.LIGHT_GRAY_CONCRETE_STAIRS,
+            BlockID.GRAY_CONCRETE_STAIRS,
+            BlockID.BLACK_CONCRETE_STAIRS,
+            BlockID.BROWN_CONCRETE_STAIRS,
+            BlockID.RED_CONCRETE_STAIRS,
+            BlockID.ORANGE_CONCRETE_STAIRS,
+            BlockID.YELLOW_CONCRETE_STAIRS,
+            BlockID.LIME_CONCRETE_STAIRS,
+            BlockID.GREEN_CONCRETE_STAIRS,
+            BlockID.CYAN_CONCRETE_STAIRS,
+            BlockID.LIGHT_BLUE_CONCRETE_STAIRS,
+            BlockID.BLUE_CONCRETE_STAIRS,
+            BlockID.PURPLE_CONCRETE_STAIRS,
+            BlockID.MAGENTA_CONCRETE_STAIRS,
+            BlockID.PINK_CONCRETE_STAIRS,
+            BlockID.POLISHED_GRANITE_STAIRS,
+            BlockID.CINNABAR_STAIRS,
+            BlockID.POLISHED_CINNABAR_STAIRS,
+            BlockID.CINNABAR_BRICK_STAIRS,
+            BlockID.SULFUR_STAIRS,
+            BlockID.POLISHED_SULFUR_STAIRS,
+            BlockID.SULFUR_BRICK_STAIRS,
+            BlockID.PACKED_ICE_BRICK_STAIRS,
+            BlockID.SNOW_BRICK_STAIRS,
+            BlockID.CALCITE_STAIRS,
+            BlockID.POLISHED_CALCITE_STAIRS,
+            BlockID.POLISHED_CALCITE_BRICK_STAIRS,
+            BlockID.WAXED_OXIDIZED_CUT_COPPER_STAIRS
     };
 
     private static final short[] PRESSURE_PLATE_IDS = {
@@ -128,6 +209,7 @@ public final class BlockTypes {
             BlockID.BAMBOO_PRESSURE_PLATE,
             BlockID.CHERRY_PRESSURE_PLATE,
             BlockID.PALE_OAK_PRESSURE_PLATE,
+            BlockID.POPLAR_PRESSURE_PLATE,
             BlockID.POLISHED_BLACKSTONE_PRESSURE_PLATE
     };
 
@@ -145,6 +227,7 @@ public final class BlockTypes {
             BlockID.BAMBOO_BUTTON,
             BlockID.CHERRY_BUTTON,
             BlockID.PALE_OAK_BUTTON,
+            BlockID.POPLAR_BUTTON,
             BlockID.POLISHED_BLACKSTONE_BUTTON
     };
 
@@ -155,6 +238,7 @@ public final class BlockTypes {
             BlockID.BAMBOO_FENCE,
             BlockID.CHERRY_FENCE,
             BlockID.PALE_OAK_FENCE,
+            BlockID.POPLAR_FENCE,
             BlockID.CRIMSON_FENCE,
             BlockID.WARPED_FENCE
     };
@@ -172,7 +256,8 @@ public final class BlockTypes {
             BlockID.MANGROVE_FENCE_GATE,
             BlockID.BAMBOO_FENCE_GATE,
             BlockID.CHERRY_FENCE_GATE,
-            BlockID.PALE_OAK_FENCE_GATE
+            BlockID.PALE_OAK_FENCE_GATE,
+            BlockID.POPLAR_FENCE_GATE
     };
 
     private static final short[] TRAPDOOR_IDS = {
@@ -189,6 +274,7 @@ public final class BlockTypes {
             BlockID.BAMBOO_TRAPDOOR,
             BlockID.CHERRY_TRAPDOOR,
             BlockID.PALE_OAK_TRAPDOOR,
+            BlockID.POPLAR_TRAPDOOR,
             BlockID.COPPER_TRAPDOOR,
             BlockID.EXPOSED_COPPER_TRAPDOOR,
             BlockID.WEATHERED_COPPER_TRAPDOOR,
@@ -215,6 +301,7 @@ public final class BlockTypes {
             BlockID.BAMBOO_DOOR,
             BlockID.CHERRY_DOOR_BLOCK,
             BlockID.PALE_OAK_DOOR,
+            BlockID.POPLAR_DOOR,
             BlockID.COPPER_DOOR,
             BlockID.EXPOSED_COPPER_DOOR,
             BlockID.WEATHERED_COPPER_DOOR,
@@ -223,6 +310,50 @@ public final class BlockTypes {
             BlockID.WAXED_EXPOSED_COPPER_DOOR,
             BlockID.WAXED_WEATHERED_COPPER_DOOR,
             BlockID.WAXED_OXIDIZED_COPPER_DOOR
+    };
+
+    private static final short[] WALL_IDS = {
+            BlockID.STONE_WALL,
+            BlockID.BORDER_BLOCK,
+            BlockID.BLACKSTONE_WALL,
+            BlockID.POLISHED_BLACKSTONE_BRICK_WALL,
+            BlockID.POLISHED_BLACKSTONE_WALL,
+            BlockID.COBBLED_DEEPSLATE_WALL,
+            BlockID.POLISHED_DEEPSLATE_WALL,
+            BlockID.DEEPSLATE_TILE_WALL,
+            BlockID.DEEPSLATE_BRICK_WALL,
+            BlockID.MUD_BRICK_WALL,
+            BlockID.TUFF_WALL,
+            BlockID.POLISHED_TUFF_WALL,
+            BlockID.TUFF_BRICK_WALL,
+            BlockID.RESIN_BRICK_WALL,
+            BlockID.SULFUR_WALL,
+            BlockID.POLISHED_SULFUR_WALL,
+            BlockID.SULFUR_BRICK_WALL,
+            BlockID.CINNABAR_WALL,
+            BlockID.POLISHED_CINNABAR_WALL,
+            BlockID.CINNABAR_BRICK_WALL,
+            BlockID.PACKED_ICE_BRICK_WALL,
+            BlockID.SNOW_BRICK_WALL,
+            BlockID.CALCITE_WALL,
+            BlockID.POLISHED_CALCITE_WALL,
+            BlockID.POLISHED_CALCITE_BRICK_WALL
+    };
+
+    private static final short[] THIN_IDS = {
+            BlockID.IRON_BARS,
+            BlockID.GLASS_PANE,
+            BlockID.STAINED_GLASS_PANE,
+            BlockID.HARD_GLASS_PANE,
+            BlockID.HARD_STAINED_GLASS_PANE,
+            BlockID.COPPER_BARS,
+            BlockID.EXPOSED_COPPER_BARS,
+            BlockID.WEATHERED_COPPER_BARS,
+            BlockID.OXIDIZED_COPPER_BARS,
+            BlockID.WAXED_COPPER_BARS,
+            BlockID.WAXED_EXPOSED_COPPER_BARS,
+            BlockID.WAXED_WEATHERED_COPPER_BARS,
+            BlockID.WAXED_OXIDIZED_COPPER_BARS
     };
 
     static {
@@ -234,6 +365,8 @@ public final class BlockTypes {
         initBitSet(FENCE_GATES, FENCE_GATE_IDS);
         initBitSet(TRAPDOORS, TRAPDOOR_IDS);
         initBitSet(DOORS, DOOR_IDS);
+        initBitSet(WALLS, WALL_IDS);
+        initBitSet(THIN, THIN_IDS);
     }
 
     private static void initBitSet(BitSet bitSet, short[] ids) {
@@ -280,5 +413,23 @@ public final class BlockTypes {
 
     public static boolean isDoor(int id) {
         return id >= 0 && id < MAX_BLOCK_ID && DOORS.get(id);
+    }
+
+    /**
+     * 带 {@code wall_connection_type_*} 状态的墙方块（含边界方块）。
+     * <p>
+     * Wall blocks carrying {@code wall_connection_type_*} states, border block included.
+     */
+    public static boolean isWall(int id) {
+        return id >= 0 && id < MAX_BLOCK_ID && WALLS.get(id);
+    }
+
+    /**
+     * 玻璃板、铁栏与铜栏杆等 {@code BlockThin} 方块。
+     * <p>
+     * {@code BlockThin} blocks: glass panes, iron bars and copper bars.
+     */
+    public static boolean isThin(int id) {
+        return id >= 0 && id < MAX_BLOCK_ID && THIN.get(id);
     }
 }

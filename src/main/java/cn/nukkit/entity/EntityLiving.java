@@ -18,10 +18,14 @@ import cn.nukkit.item.ItemTurtleShell;
 import cn.nukkit.item.enchantment.Enchantment;
 import cn.nukkit.lang.TranslationContainer;
 import cn.nukkit.level.GameRule;
+import cn.nukkit.level.Level;
 import cn.nukkit.level.Sound;
 import cn.nukkit.level.format.FullChunk;
+import cn.nukkit.level.format.anvil.Chunk;
+import cn.nukkit.level.format.leveldb.structure.LevelDBChunk;
 import cn.nukkit.math.AxisAlignedBB;
 import cn.nukkit.math.NukkitMath;
+import cn.nukkit.math.SimpleAxisAlignedBB;
 import cn.nukkit.math.Vector3;
 import cn.nukkit.nbt.tag.CompoundTag;
 import cn.nukkit.nbt.tag.FloatTag;
@@ -39,8 +43,27 @@ import java.util.*;
  */
 public abstract class EntityLiving extends Entity implements EntityDamageable {
 
+    // 保留插件的气泡柱、眼高和药效回调顺序。
+    // Keep the order of bubble, eye height and effect callbacks for plugins.
+    private static final ClassValue<Boolean> PRESERVE_BUBBLE_PROBE_ORDER = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            try {
+                return type.getClassLoader() != Entity.class.getClassLoader()
+                        || type.getMethod("isInsideBubbleColumn").getDeclaringClass() != Entity.class
+                        || type.getMethod("hasEffect", int.class).getDeclaringClass() != Entity.class;
+            } catch (NoSuchMethodException | SecurityException | LinkageError unavailable) {
+                return true;
+            }
+        }
+    };
+
+    private SimpleAxisAlignedBB rideableScanBox;
+
     public EntityLiving(FullChunk chunk, CompoundTag nbt) {
         super(chunk, nbt);
+        // Players defer initEntity until login; mobs have already loaded their effects in super.
+        this.initializeMovementState();
     }
 
     @Override
@@ -56,18 +79,30 @@ public abstract class EntityLiving extends Entity implements EntityDamageable {
     protected int attackTime = 0;
     protected int knockBackTime = 0;
 
-    protected float movementSpeed = 0.1f;
+    protected float movementSpeed;
 
     protected int turtleTicks = 0;
+
+    private boolean inPowderSnow;
 
     private boolean blocking = false;
 
     protected final boolean isDrowned = this instanceof EntityDrowned;
 
-    private final Map<String, EntityMovementSpeedModifier> movementSpeedModifiers = new HashMap<>();
+    private Map<String, EntityMovementSpeedModifier> movementSpeedModifiers;
+
+    private void initializeMovementState() {
+        if (this.movementSpeedModifiers == null) {
+            this.movementSpeedModifiers = new HashMap<>();
+            this.movementSpeed = 0.1f;
+        }
+    }
 
     @Override
     protected void initEntity() {
+        // Entity's constructor loads ActiveEffects through this virtual method, before field
+        // initializers would run. Initialize both values here and never overwrite the loaded speed.
+        this.initializeMovementState();
         super.initEntity();
 
         if (this.namedTag.contains("HealF")) {
@@ -111,7 +146,8 @@ public abstract class EntityLiving extends Entity implements EntityDamageable {
 
     @Override
     public boolean canBeAffected(int effectId) {
-        return !(this instanceof EntitySmite) || effectId != Effect.REGENERATION && effectId != Effect.POISON;
+        return !(this instanceof EntitySmite)
+                || effectId != Effect.REGENERATION && effectId != Effect.POISON && effectId != Effect.FREEZING;
     }
 
     @Override
@@ -206,9 +242,19 @@ public abstract class EntityLiving extends Entity implements EntityDamageable {
         this.knockBack(attacker, damage, x, z, 0.3);
     }
 
+    /** Fraction of an incoming knockback impulse resisted, from zero to one. */
+    public double getKnockBackResistance() {
+        return 0;
+    }
+
     public void knockBack(Entity attacker, double damage, double x, double z, double base) {
         double f = Math.sqrt(x * x + z * z);
         if (f <= 0) {
+            return;
+        }
+
+        double kept = 1 - Math.max(0, Math.min(1, this.getKnockBackResistance()));
+        if (kept <= 0) {
             return;
         }
 
@@ -219,9 +265,9 @@ public abstract class EntityLiving extends Entity implements EntityDamageable {
         motion.x /= 2d;
         motion.y /= 2d;
         motion.z /= 2d;
-        motion.x += x * f * base;
-        motion.y += base;
-        motion.z += z * f * base;
+        motion.x += x * f * base * kept;
+        motion.y += base * kept;
+        motion.z += z * f * base * kept;
 
         if (motion.y > base) {
             motion.y = base;
@@ -269,6 +315,117 @@ public abstract class EntityLiving extends Entity implements EntityDamageable {
         }
     }
 
+    /**
+     * @return 本次更新末尾完全冻结的 tick 数，用于补偿伤害周期。
+     *         Fully frozen ticks at the end of this update, for damage catch-up.
+     */
+    protected int tickFreezingState(int tickDiff) {
+        this.inPowderSnow = this.getCollisionHelper().isInsideBlock(this.boundingBox, Block.POWDER_SNOW);
+
+        if (this.inPowderSnow && this.fireTicks > 0) {
+            this.meltPowderSnow();
+            this.extinguish();
+        }
+
+        int elapsed = Math.max(1, tickDiff);
+        int current = this.freezingTicks;
+        int target = this.shouldFreeze()
+                ? (int) Math.min(140L, (long) current + elapsed)
+                : (int) Math.max(0L, current - 2L * elapsed);
+        if (target != current) {
+            this.setFreezingTicks(target);
+        }
+        return target == 140 ? elapsed - Math.max(0, 140 - current - 1) : 0;
+    }
+
+    /**
+     * 冰冻药水与细雪同样累积冻结值；着火、火焰与岩浆会抵消药水的冰冻。
+     * <p>
+     * The Freezing effect accumulates like powder snow; being on fire, standing in fire or lava nullifies it.
+     */
+    private boolean shouldFreeze() {
+        if (!this.canFreeze()) {
+            return false;
+        }
+        if (this.inPowderSnow) {
+            return true;
+        }
+        return this.hasEffect(Effect.FREEZING)
+                && this.fireTicks <= 0
+                && !this.isInsideOfFire()
+                && !this.isInsideOfLava();
+    }
+
+    private void meltPowderSnow() {
+        // BE：非玩家生物需要 mobGriefing，玩家始终可以融雪。
+        // BE: non-player mobs need mobGriefing; players always melt the block.
+        if (!(this instanceof Player) && !this.level.getGameRules().getBoolean(GameRule.MOB_GRIEFING)) {
+            return;
+        }
+        for (Block block : this.getCollisionHelper().getCollisionBlocks()) {
+            if (block.getId() == Block.POWDER_SNOW) {
+                this.level.setBlock(block, Block.get(BlockID.AIR), true, true);
+            }
+        }
+    }
+
+    protected void applyFreezingDamage(int fullyFrozenTicks) {
+        if (fullyFrozenTicks <= 0 || !this.isAlive() || this.freezingTicks < 140 || !this.canFreeze()) {
+            return;
+        }
+        // BE 的 freezeDamage 只保护玩家；生物即使规则关闭也吃冰霜伤害。
+        // BE's freezeDamage rule only protects players; mobs still take freezing damage.
+        if (this instanceof Player && !this.level.getGameRules().getBoolean(GameRule.FREEZE_DAMAGE)) {
+            return;
+        }
+        // 只检查满冻结后的区间，每次补偿更新最多造成一次伤害。
+        // Only the fully frozen part of a caught-up update is eligible, with at most one hit per update.
+        if (!hitsResidue((long) this.getServer().getTick() - fullyFrozenTicks + 1, fullyFrozenTicks, 40, 0)) {
+            return;
+        }
+
+        int damage = this.getFrostbiteInjury();
+        if (damage <= 0) {
+            return;
+        }
+
+        Block feet = this.getLevelBlock();
+        if (feet != null && feet.getId() == Block.POWDER_SNOW) {
+            this.attack(new EntityDamageByBlockEvent(feet, this, DamageCause.FREEZING, damage));
+        } else {
+            this.attack(new EntityDamageEvent(this, DamageCause.FREEZING, damage));
+        }
+    }
+
+    public boolean canFreeze() {
+        return true;
+    }
+
+    protected static boolean hasFreezeImmuneArmor(Item[] armor) {
+        if (armor == null) {
+            return false;
+        }
+        for (Item item : armor) {
+            if (item == null || item.isNull()) {
+                continue;
+            }
+            int id = item.getId();
+            if (id == Item.LEATHER_HELMET || id == Item.LEATHER_CHESTPLATE
+                    || id == Item.LEATHER_LEGGINGS || id == Item.LEATHER_BOOTS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 冻结状态及方块碰撞已更新，冻结伤害尚未结算。 After collisions, before freezing damage. */
+    protected void onFreezingStateUpdated(int previousFreezingTicks) {
+    }
+
+    public boolean isInPowderSnow() {
+        return this.inPowderSnow;
+    }
+
     @Override
     public boolean entityBaseTick(int tickDiff) {
         boolean inWater = this.isSubmerged();
@@ -308,9 +465,18 @@ public abstract class EntityLiving extends Entity implements EntityDamageable {
             }
         }
 
+        int previousFreezingTicks = this.freezingTicks;
+        int fullyFrozenTicks = this.isAlive() ? this.tickFreezingState(tickDiff) : 0;
+
         boolean hasUpdate = super.entityBaseTick(tickDiff);
+        this.onFreezingStateUpdated(previousFreezingTicks);
 
         if (this.isAlive()) {
+            if (this.freezingTicks > 0) {
+                // 冻结或解冻尚未结束时，静止实体也必须保留在世界更新列表中。
+                // Stationary entities must keep ticking while freezing or thawing.
+                hasUpdate = true;
+            }
             if (this.isInsideOfSolid()) {
                 hasUpdate = true;
                 this.attack(new EntityDamageEvent(this, DamageCause.SUFFOCATION, 1));
@@ -321,81 +487,12 @@ public abstract class EntityLiving extends Entity implements EntityDamageable {
             }
 
             if (this.level.getGameRules().getBoolean(GameRule.FIRE_DAMAGE) && !this.hasEffect(Effect.FIRE_RESISTANCE)) {
-                if (this.isInsideOfLava()) {
-                    this.inLavaTicks++;
-                    if ((this.inLavaTicks % 10) == 0) {
-                        Block lavaBlock = level.getBlock(this.getFloorX(), this.getFloorY(), this.getFloorZ());
-                        if (!(lavaBlock instanceof BlockLava)) {
-                            lavaBlock = lavaBlock.getLevelBlockAtLayer(1);
-                        }
-                        this.attack(new EntityDamageByBlockEvent(lavaBlock, this, DamageCause.LAVA, 4));
-                        this.inLavaTicks = 0;
-                    }
-                }
-
-                if (this.isInsideOfFire()) {
-                    this.inFireTicks++;
-                    if ((this.inFireTicks % 10) == 0) {
-                        Block fireBlock = level.getBlock(this.getFloorX(), this.getFloorY(), this.getFloorZ());
-                        int fireDamage = 1;
-                        if (fireBlock instanceof BlockSoulFire) {
-                            fireDamage = 2;
-                        }
-                        this.attack(new EntityDamageByBlockEvent(fireBlock, this, DamageCause.FIRE, fireDamage));
-                        this.inFireTicks = 0;
-                    }
-                }
+                this.tickFireDamage();
             }
 
-            boolean inBubbleColumn = this.isInsideBubbleColumn();
-            if (inWater && !inBubbleColumn && !this.hasEffect(Effect.WATER_BREATHING) && !this.hasEffect(Effect.CONDUIT_POWER)) {
-                if (this instanceof EntitySwimming || this.isDrowned || this instanceof EntitySkeletonHorse || this instanceof EntityIronGolem || this instanceof Player player && (player.isCreative() || player.isSpectator())) {
-                    this.setAirTicks(400);
-                } else {
-                    if (turtleTicks <= 0 && level.getCurrentTick() % respirationTick == 0) {
-                        hasUpdate = true;
-                        int airTicks = this.getAirTicks() - tickDiff;
-
-                        if (airTicks <= -20) {
-                            airTicks = 0;
-                            if (!(this instanceof Player) || level.getGameRules().getBoolean(GameRule.DROWNING_DAMAGE)) {
-                                this.attack(new EntityDamageEvent(this, DamageCause.DROWNING, 2));
-                            }
-                        }
-
-                        this.setAirTicks(airTicks);
-                    }
-                }
-            } else {
-                if (this instanceof EntitySwimming) {
-                    hasUpdate = true;
-                    int airTicks = this.getAirTicks() - tickDiff;
-
-                    if (airTicks <= -20) {
-                        airTicks = 0;
-                        this.attack(new EntityDamageEvent(this, DamageCause.SUFFOCATION, 2));
-                    }
-
-                    this.setAirTicks(airTicks);
-                } else {
-                    int airTicks = getAirTicks();
-                    if (airTicks < 400) {
-                        setAirTicks(Math.min(400, airTicks + tickDiff * 5));
-                    }
-                }
-            }
-
-            // Check collisions with blocks
-            if ((this instanceof Player || this instanceof BaseEntity) && this.riding == null && this.age % (this instanceof Player ? 2 : 10) == 0) {
-                int floorY = NukkitMath.floorDouble(this.y - 0.25);
-                if (floorY != getFloorY()) {
-                    Block block = this.level.getBlock(this.chunk, getFloorX(), floorY, getFloorZ(), false);
-                    if (block instanceof BlockCactus) {
-                        block.onEntityCollide(this);
-                    } else if (block instanceof BlockMagma) {
-                        block.onEntityCollide(this);
-                    }
-                }
+            hasUpdate |= this.tickAirSupply(inWater, respirationTick, tickDiff);
+            if ((this instanceof Player || this instanceof BaseEntity) && this.riding == null) {
+                this.checkFloorCollision(tickDiff);
             }
 
             if (this.attackTime > 0) {
@@ -407,17 +504,132 @@ public abstract class EntityLiving extends Entity implements EntityDamageable {
                 this.knockBackTime -= tickDiff;
             }
 
-            if (this.riding == null && this.age % 2 == 1 && !this.closed && this.isAlive()) {
-                Entity[] e = level.getNearbyEntities(this.boundingBox.grow(0.20000000298023224, 0.0D, 0.20000000298023224), this, false, true);
-                for (Entity entity : e) {
-                    if (entity instanceof EntityRideable && !entity.closed && entity.isAlive()) {
-                        this.collidingWith(entity);
-                    }
+            if (this.riding == null && this.age % 2 == 1 && !this.closed && this.isAlive()
+                    && (level.getClass() != Level.class || level.hasRideableEntities())) {
+                for (Entity entity : this.findNearbyRideables()) {
+                    this.collidingWith(entity);
                 }
             }
+
+            this.applyFreezingDamage(fullyFrozenTicks);
         }
 
         return hasUpdate;
+    }
+
+    private void tickFireDamage() {
+        if (this.isInsideOfLava()) {
+            this.inLavaTicks++;
+            if ((this.inLavaTicks % 10) == 0) {
+                Block lavaBlock = level.getBlock(this.getFloorX(), this.getFloorY(), this.getFloorZ());
+                if (!(lavaBlock instanceof BlockLava)) {
+                    lavaBlock = lavaBlock.getLevelBlock(BlockLayer.WATERLOGGED);
+                }
+                this.attack(new EntityDamageByBlockEvent(lavaBlock, this, DamageCause.LAVA, 4));
+                this.inLavaTicks = 0;
+            }
+        }
+
+        if (this.isInsideOfFire()) {
+            this.inFireTicks++;
+            if ((this.inFireTicks % 10) == 0) {
+                Block fireBlock = level.getBlock(this.getFloorX(), this.getFloorY(), this.getFloorZ());
+                int fireDamage = 1;
+                if (fireBlock instanceof BlockSoulFire) {
+                    fireDamage = 2;
+                }
+                this.attack(new EntityDamageByBlockEvent(fireBlock, this, DamageCause.FIRE, fireDamage));
+                this.inFireTicks = 0;
+            }
+        }
+    }
+
+    private boolean isUnderwaterWithoutAir(boolean inWater) {
+        boolean nativeChunk = this.chunk != null
+                && (this.chunk.getClass() == LevelDBChunk.class || this.chunk.getClass() == Chunk.class);
+        boolean probeFirst = !nativeChunk || this.level.getClass() != Level.class || PRESERVE_BUBBLE_PROBE_ORDER.get(getClass());
+        if (probeFirst && this.isInsideBubbleColumn()) {
+            return false;
+        }
+        if (!inWater || this.hasEffect(Effect.WATER_BREATHING) || this.hasEffect(Effect.CONDUIT_POWER)) {
+            return false;
+        }
+        return probeFirst || !this.isInsideBubbleColumn();
+    }
+
+    private boolean tickAirSupply(boolean inWater, int respirationTick, int tickDiff) {
+        if (this.isUnderwaterWithoutAir(inWater)) {
+            if (this instanceof EntitySwimming || this.isDrowned || this instanceof EntitySkeletonHorse
+                    || this instanceof EntityIronGolem || this instanceof Player player && (player.isCreative() || player.isSpectator())) {
+                this.setAirTicks(400);
+                return false;
+            }
+            if (turtleTicks > 0 || level.getCurrentTick() % respirationTick != 0) {
+                return false;
+            }
+        } else if (!(this instanceof EntitySwimming)) {
+            int airTicks = this.getAirTicks();
+            if (airTicks < 400) {
+                this.setAirTicks(Math.min(400, airTicks + tickDiff * 5));
+            }
+            return false;
+        }
+
+        int airTicks = this.getAirTicks() - tickDiff;
+        if (airTicks <= -20) {
+            airTicks = 0;
+            if (!(this instanceof Player) || level.getGameRules().getBoolean(GameRule.DROWNING_DAMAGE)) {
+                DamageCause cause = this instanceof EntitySwimming ? DamageCause.SUFFOCATION : DamageCause.DROWNING;
+                this.attack(new EntityDamageEvent(this, cause, 2));
+            }
+        }
+        this.setAirTicks(airTicks);
+        return true;
+    }
+
+    private void checkFloorCollision(int tickDiff) {
+        int period = this instanceof Player ? 2 : 10;
+        // A caught-up mob tick covers the ages [age - tickDiff + 1, age] (age was already advanced).
+        boolean due = tickDiff <= 1 || this instanceof Player
+                ? this.age % period == 0
+                : hitsResidue((long) this.age - tickDiff + 1, tickDiff, period, 0);
+        if (!due) {
+            return;
+        }
+
+        int floorY = NukkitMath.floorDouble(this.y - 0.25);
+        if (floorY == getFloorY()) {
+            return;
+        }
+        int x = getFloorX();
+        int z = getFloorZ();
+        int id = this.getBuiltinBlockIdAt(x, floorY, z, BlockLayer.NORMAL);
+        if (id >= 0 && id != Block.CACTUS && id != Block.MAGMA) {
+            return;
+        }
+        Block block = this.level.getBlock(this.chunk, x, floorY, z, false);
+        if (block instanceof BlockCactus || block instanceof BlockMagma) {
+            block.onEntityCollide(this);
+        }
+    }
+
+    private Entity[] findNearbyRideables() {
+        final double margin = 0.2F;
+        AxisAlignedBB bounds = this.boundingBox;
+        if (level.getClass() != Level.class || bounds.getClass() != SimpleAxisAlignedBB.class) {
+            return level.getNearbyRideables(bounds.grow(margin, 0, margin), this);
+        }
+
+        // 载具回调可能重入同一实体的 tick，外层扫描结束前不能复用这个碰撞箱。
+        SimpleAxisAlignedBB box = this.rideableScanBox;
+        this.rideableScanBox = null;
+        if (box == null) box = new SimpleAxisAlignedBB(0, 0, 0, 0, 0, 0);
+        try {
+            box.setBB(bounds).expand(margin, 0, margin);
+            return level.getNearbyRideables(box, this);
+        } finally {
+            this.rideableScanBox = box;
+        }
     }
 
     public Item[] getDrops() {

@@ -1,6 +1,7 @@
 package cn.nukkit.network.protocol;
 
 import cn.nukkit.network.protocol.types.datastore.*;
+import com.google.gson.Gson;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -13,8 +14,12 @@ public class ClientboundDataStorePacket extends DataPacket {
     private static final int TYPE_NONE = 0;
     private static final int TYPE_BOOL = 1;
     private static final int TYPE_INT64 = 2;
+    private static final int TYPE_DOUBLE = 3;
     private static final int TYPE_STRING = 4;
+    private static final int TYPE_LIST = 5;
     private static final int TYPE_OBJECT = 6;
+
+    private static final Gson GSON = new Gson();
 
     private List<DataStoreAction> updates = new ArrayList<>();
 
@@ -34,6 +39,12 @@ public class ClientboundDataStorePacket extends DataPacket {
         this.reset();
         this.putUnsignedVarInt(updates.size());
         for (DataStoreAction action : updates) {
+            if (this.protocol >= ProtocolInfo.v1_26_70 && action instanceof DataStoreChange change
+                    && change.getNewValue() == null) {
+                this.putUnsignedVarInt(DataStoreAction.Type.REMOVAL.ordinal());
+                this.putString(change.resolveVariableName());
+                continue;
+            }
             this.putUnsignedVarInt(action.getType().ordinal());
             switch (action.getType()) {
                 case UPDATE:
@@ -63,6 +74,14 @@ public class ClientboundDataStorePacket extends DataPacket {
     }
 
     private void writeDataStoreUpdate(DataStoreUpdate update) {
+        if (this.protocol >= ProtocolInfo.v1_26_70) {
+            this.putString(update.resolveVariableName());
+            this.writeVariableValue2259(update.getData());
+            String path = update.getPath();
+            boolean legacyPath = update.getVariableName() == null && path != null && !path.isEmpty();
+            this.putLInt(legacyPath ? update.getPathUpdateCount() : update.getPropertyUpdateCount());
+            return;
+        }
         this.putString(update.getDataStoreName());
         this.putString(update.getProperty());
         this.putString(update.getPath());
@@ -119,24 +138,41 @@ public class ClientboundDataStorePacket extends DataPacket {
     }
 
     private void writeDataStoreChange(DataStoreChange change) {
-        this.putString(change.getDataStoreName());
-        this.putString(change.getProperty());
+        if (this.protocol >= ProtocolInfo.v1_26_70) {
+            this.putString(change.resolveVariableName());
+        } else {
+            this.putString(change.getDataStoreName());
+            this.putString(change.getProperty());
+        }
         this.putLInt(change.getUpdateCount());
         writeChangeValue(change.getNewValue());
     }
 
     private void writeChangeValue(Object value) {
+        if (this.protocol >= ProtocolInfo.v1_26_70) {
+            this.writeVariableValue2259(value);
+            return;
+        }
         if (value == null) {
             this.putLInt(TYPE_NONE);
         } else if (value instanceof Boolean b) {
             this.putLInt(TYPE_BOOL);
             this.putBoolean(b);
+        } else if (value instanceof Double || value instanceof Float) {
+            this.putLInt(TYPE_DOUBLE);
+            this.putLDouble(((Number) value).doubleValue());
         } else if (value instanceof Number n) {
             this.putLInt(TYPE_INT64);
             this.putLLong(n.longValue());
         } else if (value instanceof String s) {
             this.putLInt(TYPE_STRING);
             this.putString(s);
+        } else if (value instanceof List<?> list) {
+            this.putLInt(TYPE_LIST);
+            this.putUnsignedVarInt(list.size());
+            for (Object item : list) {
+                writeChangeValue(item);
+            }
         } else if (value instanceof Map<?, ?> map) {
             this.putLInt(TYPE_OBJECT);
             this.putUnsignedVarInt(map.size());
@@ -149,7 +185,27 @@ public class ClientboundDataStorePacket extends DataPacket {
         }
     }
 
+    private void writeVariableValue2259(Object value) {
+        if (value instanceof Boolean b) {
+            this.putUnsignedVarInt(1);
+            this.putBoolean(b);
+        } else if (value instanceof Number n) {
+            this.putUnsignedVarInt(0);
+            this.putLDouble(n.doubleValue());
+        } else if (value instanceof String s) {
+            this.putUnsignedVarInt(2);
+            this.putString(s);
+        } else if (value instanceof Map || value instanceof List) {
+            this.putUnsignedVarInt(2);
+            this.putString(GSON.toJson(value));
+        } else {
+            throw new IllegalStateException("Invalid data store change value for v2259: " + value);
+        }
+    }
+
     private void writeDataStoreRemoval(DataStoreRemoval removal) {
-        this.putString(removal.getDataStoreName());
+        this.putString(this.protocol >= ProtocolInfo.v1_26_70
+                ? removal.resolveVariableName()
+                : removal.getDataStoreName());
     }
 }

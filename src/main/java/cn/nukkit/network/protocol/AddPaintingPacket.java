@@ -49,11 +49,7 @@ public class AddPaintingPacket extends DataPacket {
         }
         this.reset();
         this.putEntityUniqueId(this.entityUniqueId);
-        if (protocol < ProtocolInfo.v1_2_0) {
-            this.putEntityUniqueId(this.entityRuntimeId);
-        } else {
-            this.putEntityRuntimeId(this.entityRuntimeId);
-        }
+        this.putEntityRuntimeId(this.entityRuntimeId);
         if (protocol < 361) {
             this.putBlockVector3((int) this.x, (int) this.y, (int) this.z);
         } else {

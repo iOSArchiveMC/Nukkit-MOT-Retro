@@ -1,9 +1,12 @@
 package cn.nukkit.utils.collection.nb;
 
 import cn.nukkit.api.NonComputationAtomic;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.longs.AbstractLongSet;
 import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongSet;
+import org.jetbrains.annotations.ApiStatus;
+import org.jspecify.annotations.NonNull;
 
 import java.io.IOException;
 import java.io.Serial;
@@ -15,6 +18,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 
@@ -125,10 +129,10 @@ public class Long2ObjectNonBlockingMap<TypeV>
     }
 
     // --- The Hash Table --------------------
-    private transient CHM _chm;
+    private transient volatile CHM _chm;
     // This next field holds the value for Key 0 - the special key value which
     // is the initial array value, and also means: no-key-inserted-yet.
-    private transient Object _val_1; // Value for Key: NO_KEY
+    private transient volatile Object _val_1; // Value for Key: NO_KEY
 
     // Time since last resize
     private transient long _last_resize_milli;
@@ -165,6 +169,40 @@ public class Long2ObjectNonBlockingMap<TypeV>
 
     // Count of reprobes
     private transient ConcurrentAutoLongTable _reprobes = new ConcurrentAutoLongTable();
+    private transient volatile Collection<TypeV> _values;
+    private transient volatile LongSet _keySet;
+    private transient volatile Set<Entry<Long, TypeV>> _entrySet;
+    private transient volatile Set<LongObjectEntry<TypeV>> _fastEntrySet;
+    private transient volatile long _writesFinished;
+    private transient volatile long _writesStarted;
+    private transient volatile boolean _trackedFromStart;
+    private static final AtomicLongFieldUpdater<Long2ObjectNonBlockingMap> FINISHED_UPDATER =
+            AtomicLongFieldUpdater.newUpdater(Long2ObjectNonBlockingMap.class, "_writesFinished");
+    private static final AtomicLongFieldUpdater<Long2ObjectNonBlockingMap> STARTED_UPDATER =
+            AtomicLongFieldUpdater.newUpdater(Long2ObjectNonBlockingMap.class, "_writesStarted");
+
+    /**
+     * 仅在首次写入前就已注册跟踪时允许跨查询复用缓存。
+     * <p>
+     * Allows cache reuse only when tracking was requested before the first write.
+     */
+    public boolean trackModifications() {
+        if (_writesStarted == 0) _trackedFromStart = true;
+        return _trackedFromStart;
+    }
+
+    /**
+     * 写入尚未全部完成时返回 0，包括首次读取版本之前就已开始的写入。
+     * <p>
+     * Returns zero during a write, even if it began before the first version query.
+     */
+    public long getModificationVersion() {
+        // 先读完成次数，再读开始次数，重叠写入必须全部结束后才能使用版本号。
+        long finished = _writesFinished;
+        long started = _writesStarted;
+        if (started == 0 && !_trackedFromStart) trackModifications();
+        return finished == started ? finished + 1 : 0;
+    }
 
     /**
      * Get and clear the current count of reprobes.  Reprobes happen on key
@@ -347,17 +385,28 @@ public class Long2ObjectNonBlockingMap<TypeV>
         return putIfMatch(key, newValue, oldValue) == oldValue;
     }
 
-    @SuppressWarnings("unchecked")
     private TypeV putIfMatch(long key, Object newVal, Object oldVal) {
+        STARTED_UPDATER.incrementAndGet(this);
+        try {
+            return updateMapping(key, newVal, oldVal);
+        } finally {
+            FINISHED_UPDATER.incrementAndGet(this);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private TypeV updateMapping(long key, Object newVal, Object oldVal) {
         if (oldVal == null || newVal == null) throw new NullPointerException();
         if (key == NO_KEY) {
             Object curVal = _val_1;
-            if (oldVal == NO_MATCH_OLD || // Do we care about expected-Value at all?
+            while (oldVal == NO_MATCH_OLD || // Do we care about expected-Value at all?
                     curVal == oldVal ||       // No instant match already?
                     (oldVal == MATCH_ANY && curVal != TOMBSTONE) ||
                     oldVal.equals(curVal)) { // Expensive equals check
-                if (!CAS(_val_1_handler, curVal, newVal)) // One shot CAS update attempt
-                    curVal = _val_1;                      // Failed; get failing witness
+                Object witness = _val_1_handler.compareAndExchange(this, curVal, newVal);
+                if (witness == curVal) break;
+                // Retry against the actual failed-CAS witness; a failed update is not success.
+                curVal = witness;
             }
             return curVal == TOMBSTONE ? null : (TypeV) curVal; // Return the last value present
         }
@@ -373,14 +422,24 @@ public class Long2ObjectNonBlockingMap<TypeV>
     @Override
     public void clear() {         // Smack a new empty table down
         CHM newchm = new CHM(this, new ConcurrentAutoLongTable(), MIN_SIZE_LOG);
-        while (!CAS(_chm_handler, _chm, newchm)) { /*Spin until the clear works*/}
-        CAS(_val_1_handler, _val_1, TOMBSTONE);
+        STARTED_UPDATER.incrementAndGet(this);
+        try {
+            while (!CAS(_chm_handler, _chm, newchm)) { /*Spin until the clear works*/}
+            CAS(_val_1_handler, _val_1, TOMBSTONE);
+        } finally {
+            FINISHED_UPDATER.incrementAndGet(this);
+        }
     }
 
     // Non-atomic clear, preserving existing large arrays
     public void clear(boolean large) {         // Smack a new empty table down
-        _chm.clear();
-        CAS(_val_1_handler, _val_1, TOMBSTONE);
+        STARTED_UPDATER.incrementAndGet(this);
+        try {
+            _chm.clear();
+            CAS(_val_1_handler, _val_1, TOMBSTONE);
+        } finally {
+            FINISHED_UPDATER.incrementAndGet(this);
+        }
     }
 
     /**
@@ -447,7 +506,7 @@ public class Long2ObjectNonBlockingMap<TypeV>
      * Auto-boxing version of {@link #remove(long, Object)}.
      */
     @Override
-    public boolean remove(Object key, Object Val) {
+    public boolean remove(@NonNull Object key, Object Val) {
         return (key instanceof Long) && remove(((Long) key).longValue(), Val);
     }
 
@@ -471,7 +530,7 @@ public class Long2ObjectNonBlockingMap<TypeV>
      * Auto-boxing version of {@link #replace}.
      */
     @Override
-    public TypeV replace(Long key, TypeV Val) {
+    public TypeV replace(Long key, @NonNull TypeV Val) {
         return replace(key.longValue(), Val);
     }
 
@@ -487,7 +546,7 @@ public class Long2ObjectNonBlockingMap<TypeV>
      * Auto-boxing version of {@link #replace}.
      */
     @Override
-    public boolean replace(Long key, TypeV oldValue, TypeV newValue) {
+    public boolean replace(Long key, @NonNull TypeV oldValue, @NonNull TypeV newValue) {
         return replace(key.longValue(), oldValue, newValue);
     }
 
@@ -608,6 +667,18 @@ public class Long2ObjectNonBlockingMap<TypeV>
             _slots = new ConcurrentAutoLongTable();
             Arrays.fill(_keys, 0);
             Arrays.fill(_vals, null);
+        }
+
+        /**
+         * 按快照槽位取值，并处理清空换表和扩容迁移。
+         * <p>
+         * Reads a snapshot slot, following table replacement and slot migration.
+         */
+        private Object get_slot(final int idx, final long key) {
+            if (_nbhml._chm != this) return _nbhml.get(key);
+            final Object value = _OHandler.getAcquire(_vals, idx);
+            if (value instanceof Prime) return copy_slot_and_check(idx, key).get_impl(key);
+            return value == TOMBSTONE ? null : value;
         }
 
         // --- get_impl ----------------------------------------------------------
@@ -1105,41 +1176,135 @@ public class Long2ObjectNonBlockingMap<TypeV>
 
 
     // --- Snapshot ------------------------------------------------------------
-    // The main class for iterating over the NBHM.  It "snapshots" a clean
-    // view of the K/V array.
-    private class SnapshotV implements Iterator<TypeV>, Enumeration<TypeV> {
-        final CHM _sschm;
+    private CHM snapshotTable() {
+        while (true) {
+            CHM topchm = _chm;
+            if (topchm._newchm == null) return topchm;
+            // 迭代开始前完成已有迁移，后续仍可能再次扩容。
+            // Finish an existing copy before iterating; later resizes remain possible.
+            topchm.help_copy_impl(true);
+        }
+    }
 
-        public SnapshotV() {
-            CHM topchm;
-            while (true) {           // Verify no table-copy-in-progress
-                topchm = _chm;
-                if (topchm._newchm == null) // No table-copy-in-progress
-                    break;
-                // Table copy in-progress - so we cannot get a clean iteration.  We
-                // must help finish the table copy before we can start iterating.
-                topchm.help_copy_impl(true);
+    /** Traverses a weakly consistent value snapshot without permitting iterator removal. */
+    public Iterator<TypeV> readOnlyValueIterator() {
+        return new ReadOnlySnapshotV<>(this);
+    }
+
+    /**
+     * 仅缓存候选槽位，不保留对象。首次查询和写入期间可能返回其他类型的值。
+     * <p>
+     * Caches slots without retaining values. Cold scans and writes may yield other types.
+     */
+    @ApiStatus.Internal
+    public final class ValueIndex {
+        private final Class<?> type;
+        private volatile Slots cached;
+        private volatile long lastProbe;
+        private volatile long emptyVersion;
+        private record Slots(long version, int[] positions) {}
+
+        public ValueIndex(Class<?> type) {
+            this.type = type;
+        }
+
+        public Iterator<TypeV> candidates() {
+            long stamp = getModificationVersion();
+            if (stamp == 0) return new Candidates(null);
+            if (stamp == emptyVersion) return Collections.emptyIterator();
+            Slots slots = cached;
+            if (slots != null && slots.version == stamp) return new Candidates(slots);
+            if (!_trackedFromStart) return new Candidates(null);
+            // 首次查询可确认空结果。仅在重复命中时建索引，避免写入频繁的区块扫描两遍。
+            // A first miss proves absence. Build slots only on reuse to avoid two scans under churn.
+            if (lastProbe != stamp) {
+                Candidates scan = new Candidates(null);
+                if (scan.hasNext()) lastProbe = stamp;
+                else if (getModificationVersion() == stamp) emptyVersion = stamp;
+                return scan;
             }
-            // The "linearization point" for the iteration.  Every key in this table
-            // will be visited, but keys added later might be skipped or even be
-            // added to a following table (also not iterated over).
-            _sschm = topchm;
-            // Warm-up the iterator
-            _idx = -1;
-            next();
+            slots = collect(stamp);
+            if (getModificationVersion() != stamp) return new Candidates(null);
+            cached = slots;
+            return new Candidates(slots);
         }
 
-        int length() {
-            return _sschm._keys.length;
+        private Slots collect(long stamp) {
+            ReadOnlySnapshotV<TypeV> values = new ReadOnlySnapshotV<>(Long2ObjectNonBlockingMap.this);
+            IntArrayList positions = new IntArrayList(2);
+            while (values.hasNext()) {
+                if (type.isInstance(values._nextV)) positions.add(values._idx);
+                values.next();
+            }
+            return new Slots(stamp, positions.toIntArray());
         }
 
-        long key(final int idx) {
-            return _sschm._keys[idx];
+        private final class Candidates extends ReadOnlySnapshotV<TypeV> {
+            private final Slots slots;
+            private int match;
+            private boolean ready;
+
+            Candidates(Slots slots) {
+                super(Long2ObjectNonBlockingMap.this);
+                this.slots = slots;
+                // 冷查询只定位首个候选，余下的类型检查由调用方完成。
+                // On a cold scan, seek the first candidate and let the caller filter the rest.
+                if (slots == null) {
+                    while (_nextV != null && !type.isInstance(_nextV)) advance();
+                }
+            }
+
+            @Override
+            public boolean hasNext() {
+                if (slots == null || ready || !super.hasNext()) return super.hasNext();
+                if (getModificationVersion() == slots.version) {
+                    // 回调可能写入映射。仅在版本未变时跳过预取项，否则从它继续完整遍历。
+                    // After a callback writes, resume at the prefetched entry instead of skipping it.
+                    if (match == slots.positions.length) {
+                        _nextV = null;
+                        return false;
+                    }
+                    int target = slots.positions[match++];
+                    if (_idx < target) {
+                        _idx = target - 1;
+                        advance();
+                    }
+                }
+                ready = super.hasNext();
+                return ready;
+            }
+
+            @Override
+            public TypeV next() {
+                if (slots != null && !hasNext()) throw new NoSuchElementException();
+                ready = false;
+                return super.next();
+            }
+        }
+    }
+
+    private static class ReadOnlySnapshotV<TypeV> implements Iterator<TypeV>, Enumeration<TypeV> {
+        private final CHM _sschm;
+        int _idx;
+        long _nextK;
+        TypeV _nextV;
+
+        ReadOnlySnapshotV(Long2ObjectNonBlockingMap<TypeV> map) {
+            _sschm = map.snapshotTable();
+            // Position zero is reserved for the key stored outside the table.
+            _nextV = map.get(NO_KEY);
+            if (_nextV == null) advance();
         }
 
-        private int _idx;           // -2 for NO_KEY, -1 for CHECK_NEW_TABLE_LONG, 0-keys.length
-        private long _nextK, _prevK; // Last 2 keys found
-        private TypeV _nextV, _prevV; // Last 2 values found
+        @SuppressWarnings("unchecked")
+        final void advance() {
+            while (_idx < _sschm._keys.length) {
+                int slot = _idx++;
+                _nextK = _sschm._keys[slot];
+                if (_nextK != NO_KEY && (_nextV = (TypeV) _sschm.get_slot(slot, _nextK)) != null) return;
+            }
+            _nextV = null;
+        }
 
         @Override
         public boolean hasNext() {
@@ -1148,29 +1313,38 @@ public class Long2ObjectNonBlockingMap<TypeV>
 
         @Override
         public TypeV next() {
-            // 'next' actually knows what the next value will be - it had to
-            // figure that out last go 'round lest 'hasNext' report true and
-            // some other thread deleted the last value.  Instead, 'next'
-            // spends all its effort finding the key that comes after the
-            // 'next' key.
-            if (_idx != -1 && _nextV == null) throw new NoSuchElementException();
-            _prevK = _nextK;          // This will become the previous key
-            _prevV = _nextV;          // This will become the previous value
-            _nextV = null;            // We have no more next-key
-            // Attempt to set <_nextK,_nextV> to the next K,V pair.
-            // _nextV is the trigger: stop searching when it is != null
-            if (_idx == -1) {        // Check for NO_KEY
-                _idx = 0;               // Setup for next phase of search
-                _nextK = NO_KEY;
-                if ((_nextV = get(_nextK)) != null) return _prevV;
-            }
-            while (_idx < length()) {  // Scan array
-                _nextK = key(_idx++); // Get a key that definitely is in the set (for the moment!)
-                if (_nextK != NO_KEY && // Found something?
-                        (_nextV = get(_nextK)) != null)
-                    break;                // Got it!  _nextK is a valid Key
-            }                         // Else keep scanning
-            return _prevV;            // Return current value.
+            if (_nextV == null) throw new NoSuchElementException();
+            TypeV current = _nextV;
+            advance();
+            return current;
+        }
+
+        @Override
+        public TypeV nextElement() {
+            return next();
+        }
+
+        @Override
+        public boolean hasMoreElements() {
+            return hasNext();
+        }
+    }
+
+    private final class SnapshotV extends ReadOnlySnapshotV<TypeV> {
+        private long _prevK;
+        private TypeV _prevV;
+
+        SnapshotV() {
+            super(Long2ObjectNonBlockingMap.this);
+        }
+
+        @Override
+        public TypeV next() {
+            if (_nextV == null) throw new NoSuchElementException();
+            _prevK = _nextK;
+            _prevV = _nextV;
+            advance();
+            return _prevV;
         }
 
         public void removeKey() {
@@ -1185,16 +1359,6 @@ public class Long2ObjectNonBlockingMap<TypeV>
             // removing the matching value for the mapping <k,v>, but the JDK always
             // removes by key, even when the value has changed.
             removeKey();
-        }
-
-        @Override
-        public TypeV nextElement() {
-            return next();
-        }
-
-        @Override
-        public boolean hasMoreElements() {
-            return hasNext();
         }
     }
 
@@ -1226,8 +1390,10 @@ public class Long2ObjectNonBlockingMap<TypeV>
      * to construction.
      */
     @Override
-    public Collection<TypeV> values() {
-        return new AbstractCollection<>() {
+    public @NonNull Collection<TypeV> values() {
+        Collection<TypeV> view = _values;
+        if (view != null) return view;
+        return _values = new AbstractCollection<>() {
             @Override
             public void clear() {
                 Long2ObjectNonBlockingMap.this.clear();
@@ -1244,7 +1410,26 @@ public class Long2ObjectNonBlockingMap<TypeV>
             }
 
             @Override
-            public Iterator<TypeV> iterator() {
+            @SuppressWarnings("unchecked")
+            public void forEach(Consumer<? super TypeV> action) {
+                Objects.requireNonNull(action);
+                CHM table = snapshotTable();
+                // 与迭代器一样先预取下一项，回调内删除或替换它不影响本次访问。
+                // Prefetch one value like the iterator so a callback cannot replace it mid-visit.
+                TypeV pending = get(NO_KEY);
+                for (int slot = 0; slot < table._keys.length; slot++) {
+                    long key = table._keys[slot];
+                    if (key == NO_KEY) continue;
+                    TypeV next = (TypeV) table.get_slot(slot, key);
+                    if (next == null) continue;
+                    if (pending != null) action.accept(pending);
+                    pending = next;
+                }
+                if (pending != null) action.accept(pending);
+            }
+
+            @Override
+            public @NonNull Iterator<TypeV> iterator() {
                 return new SnapshotV();
             }
         };
@@ -1258,13 +1443,36 @@ public class Long2ObjectNonBlockingMap<TypeV>
      * <strong>non-auto-boxing</strong> {@link #nextLong} function.
      */
     public class IteratorLong implements Iterator<Long>, Enumeration<Long>, LongIterator {
-        private final SnapshotV _ss;
+        private final CHM _sschm;
+        private int _idx = -1;
+        private long _nextK, _prevK;
+        private boolean _hasNext, _canRemove;
 
         /**
          * A new IteratorLong
          */
         public IteratorLong() {
-            _ss = new SnapshotV();
+            _sschm = snapshotTable();
+            _hasNext = advance();
+        }
+
+        private boolean advance() {
+            if (_idx == -1) {
+                _idx = 0;
+                _nextK = NO_KEY;
+                if (get(NO_KEY) != null) {
+                    return true;
+                }
+            }
+            while (_idx < _sschm._keys.length) {
+                final int slot = _idx++;
+                final long key = _sschm._keys[slot];
+                if (key != NO_KEY && _sschm.get_slot(slot, key) != null) {
+                    _nextK = key;
+                    return true;
+                }
+            }
+            return false;
         }
 
         /**
@@ -1272,7 +1480,9 @@ public class Long2ObjectNonBlockingMap<TypeV>
          */
         @Override
         public void remove() {
-            _ss.removeKey();
+            if (!_canRemove) throw new IllegalStateException();
+            Long2ObjectNonBlockingMap.this.putIfMatch(_prevK, TOMBSTONE, NO_MATCH_OLD);
+            _canRemove = false;
         }
 
         /**
@@ -1280,8 +1490,7 @@ public class Long2ObjectNonBlockingMap<TypeV>
          */
         @Override
         public Long next() {
-            _ss.next();
-            return _ss._prevK;
+            return nextLong();
         }
 
         /**
@@ -1289,8 +1498,11 @@ public class Long2ObjectNonBlockingMap<TypeV>
          */
         @Override
         public long nextLong() {
-            _ss.next();
-            return _ss._prevK;
+            if (!_hasNext) throw new NoSuchElementException();
+            _prevK = _nextK;
+            _canRemove = true;
+            _hasNext = advance();
+            return _prevK;
         }
 
         /**
@@ -1298,7 +1510,7 @@ public class Long2ObjectNonBlockingMap<TypeV>
          */
         @Override
         public boolean hasNext() {
-            return _ss.hasNext();
+            return _hasNext;
         }
 
         /**
@@ -1350,10 +1562,12 @@ public class Long2ObjectNonBlockingMap<TypeV>
      * to construction.
      */
     @Override
-    public LongSet keySet() {
-        return new AbstractLongSet() {
+    public @NonNull LongSet keySet() {
+        LongSet view = _keySet;
+        if (view != null) return view;
+        return _keySet = new AbstractLongSet() {
             @Override
-            public LongIterator iterator() {
+            public @NonNull LongIterator iterator() {
                 return new IteratorLong();
             }
 
@@ -1499,8 +1713,10 @@ public class Long2ObjectNonBlockingMap<TypeV>
      * this version requires <strong>auto-boxing</strong> the keys.
      */
     @Override
-    public Set<Entry<Long, TypeV>> entrySet() {
-        return new AbstractSet<>() {
+    public @NonNull Set<Entry<Long, TypeV>> entrySet() {
+        Set<Entry<Long, TypeV>> view = _entrySet;
+        if (view != null) return view;
+        return _entrySet = new AbstractSet<>() {
             @Override
             public void clear() {
                 Long2ObjectNonBlockingMap.this.clear();
@@ -1525,14 +1741,16 @@ public class Long2ObjectNonBlockingMap<TypeV>
             }
 
             @Override
-            public Iterator<Entry<Long, TypeV>> iterator() {
+            public @NonNull Iterator<Entry<Long, TypeV>> iterator() {
                 return new SnapshotESlow();
             }
         };
     }
 
     public Set<LongObjectEntry<TypeV>> fastEntrySet() {
-        return new AbstractSet<>() {
+        Set<LongObjectEntry<TypeV>> view = _fastEntrySet;
+        if (view != null) return view;
+        return _fastEntrySet = new AbstractSet<>() {
             @Override
             public void clear() {
                 Long2ObjectNonBlockingMap.this.clear();
@@ -1557,7 +1775,7 @@ public class Long2ObjectNonBlockingMap<TypeV>
             }
 
             @Override
-            public Iterator<LongObjectEntry<TypeV>> iterator() {
+            public @NonNull Iterator<LongObjectEntry<TypeV>> iterator() {
                 return new SnapshotE();
             }
         };
@@ -1611,6 +1829,13 @@ public class Long2ObjectNonBlockingMap<TypeV>
             // field, the CHM in _kvs[0] won't be in sync.
             //
             // Wipe out the cloned array (it was shallow anyways).
+            t._values = null;
+            t._keySet = null;
+            t._entrySet = null;
+            t._fastEntrySet = null;
+            t._writesFinished = 0;
+            t._writesStarted = 0;
+            t._trackedFromStart = false;
             t.clear();
             // Now copy sanely
             for (long K : keySetLong())
@@ -1627,7 +1852,7 @@ public class Long2ObjectNonBlockingMap<TypeV>
      */
     @Override
     @Deprecated
-    public TypeV computeIfAbsent(Long key, Function<? super Long, ? extends TypeV> mappingFunction) {
+    public TypeV computeIfAbsent(Long key, @NonNull Function<? super Long, ? extends TypeV> mappingFunction) {
         return ConcurrentMap.super.computeIfAbsent(key, mappingFunction);
     }
 
@@ -1636,7 +1861,7 @@ public class Long2ObjectNonBlockingMap<TypeV>
      */
     @Override
     @Deprecated
-    public TypeV computeIfPresent(Long key, BiFunction<? super Long, ? super TypeV, ? extends TypeV> remappingFunction) {
+    public TypeV computeIfPresent(Long key, @NonNull BiFunction<? super Long, ? super TypeV, ? extends TypeV> remappingFunction) {
         return ConcurrentMap.super.computeIfPresent(key, remappingFunction);
     }
 
@@ -1645,7 +1870,7 @@ public class Long2ObjectNonBlockingMap<TypeV>
      */
     @Override
     @Deprecated
-    public TypeV compute(Long key, BiFunction<? super Long, ? super TypeV, ? extends TypeV> remappingFunction) {
+    public TypeV compute(Long key, @NonNull BiFunction<? super Long, ? super TypeV, ? extends TypeV> remappingFunction) {
         return ConcurrentMap.super.compute(key, remappingFunction);
     }
 
@@ -1654,7 +1879,7 @@ public class Long2ObjectNonBlockingMap<TypeV>
      */
     @Override
     @Deprecated
-    public TypeV merge(Long key, TypeV value, BiFunction<? super TypeV, ? super TypeV, ? extends TypeV> remappingFunction) {
+    public TypeV merge(Long key, @NonNull TypeV value, @NonNull BiFunction<? super TypeV, ? super TypeV, ? extends TypeV> remappingFunction) {
         return ConcurrentMap.super.merge(key, value, remappingFunction);
     }
 }  // End Long2ObjectNonBlockingMap class

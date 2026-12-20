@@ -11,6 +11,7 @@ import cn.nukkit.network.session.RakNetPlayerSession;
 import cn.nukkit.utils.Utils;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.*;
 import io.netty.channel.epoll.Epoll;
@@ -24,7 +25,10 @@ import io.netty.util.internal.PlatformDependent;
 import lombok.extern.log4j.Log4j2;
 import org.cloudburstmc.netty.channel.raknet.RakChannelFactory;
 import org.cloudburstmc.netty.channel.raknet.RakChildChannel;
+import org.cloudburstmc.netty.channel.raknet.RakConstants;
 import org.cloudburstmc.netty.channel.raknet.config.RakChannelOption;
+import org.cloudburstmc.netty.channel.raknet.packet.RakDatagramPacket;
+import org.cloudburstmc.netty.handler.codec.raknet.common.RakSessionCodec;
 import org.cloudburstmc.netty.handler.codec.raknet.server.RakServerRateLimiter;
 
 import java.lang.reflect.Constructor;
@@ -45,6 +49,9 @@ import java.util.concurrent.TimeUnit;
 @Log4j2
 public class RakNetInterface implements AdvancedSourceInterface {
 
+    static final int MAX_INBOUND_PACKETS_PER_INTERFACE_TICK = 2048;
+    static final long MAX_INBOUND_BYTES_PER_INTERFACE_TICK = 6L * 1024L * 1024L;
+
     private final Server server;
     private Network network;
 
@@ -56,6 +63,7 @@ public class RakNetInterface implements AdvancedSourceInterface {
     private final Set<RakNetPlayerSession> pendingSessions = Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     private final long serverId = ThreadLocalRandom.current().nextLong();
+    private int inboundRoundRobinCursor;
 
     public RakNetInterface(Server server) {
         this.server = server;
@@ -74,6 +82,11 @@ public class RakNetInterface implements AdvancedSourceInterface {
         ServerBootstrap bootstrap = new ServerBootstrap()
                 .channelFactory(RakChannelFactory.server(transport.datagramChannel))
                 .group(this.eventLoopGroup)
+                // 网络缓冲池化：全局默认 io.netty.allocator.type=unpooled 会让每个数据报/发送批次注册 Cleaner，
+                // 在事件循环间形成全局锁；RakNet 会话配置把未知选项委托给底层通道，在服务端通道设定即可覆盖收发。
+                // Pooled network buffers: the unpooled default registers a Cleaner per datagram/batch and forms a
+                // global lock across event loops; RakNet session configs delegate unknown options, so one set here covers both directions.
+                .option(ChannelOption.ALLOCATOR, PooledByteBufAllocator.DEFAULT)
                 .option(RakChannelOption.RAK_GUID, this.serverId)
                 .option(RakChannelOption.RAK_SUPPORTED_PROTOCOLS, new int[]{5, 6, 7 , 8, 9, 10, 11}) // 新加入支持5,6,7版本
                 .childOption(RakChannelOption.RAK_ORDERING_CHANNELS, 1)
@@ -106,7 +119,11 @@ public class RakNetInterface implements AdvancedSourceInterface {
                 .childHandler(new ChannelInitializer<>() {
                     @Override
                     protected void initChannel(Channel channel) {
-                        RakNetPlayerSession nukkitSession = new RakNetPlayerSession(RakNetInterface.this, (RakChildChannel) channel);
+                        RakChildChannel child = (RakChildChannel) channel;
+                        ChannelPipeline pipeline = child.rakPipeline();
+                        pipeline.addBefore(RakSessionCodec.NAME, "mot-retransmission-timeout",
+                                new RetransmissionTimeout(pipeline.get(RakSessionCodec.class)));
+                        RakNetPlayerSession nukkitSession = new RakNetPlayerSession(RakNetInterface.this, child);
                         RakNetInterface.this.pendingSessions.add(nukkitSession);
                         channel.pipeline().addLast("nukkit-handler", nukkitSession);
                     }
@@ -143,6 +160,30 @@ public class RakNetInterface implements AdvancedSourceInterface {
         this.ipv6Channel = v6Channel;
     }
 
+    /**
+     * 重发会改序号，过早重发会让每次确认都失效。独立的 ping 能在可靠队列停滞时更新往返时间。
+     * <p>
+     * Resends change the sequence number and invalidate late ACKs. Ping still advances when the reliable queue stalls.
+     */
+    static final class RetransmissionTimeout extends ChannelOutboundHandlerAdapter {
+        private final RakSessionCodec session;
+
+        RetransmissionTimeout(RakSessionCodec session) {
+            this.session = session;
+        }
+
+        @Override
+        public void write(ChannelHandlerContext ctx, Object message, ChannelPromise promise) {
+            if (message instanceof RakDatagramPacket datagram && datagram.getNextSend() > 0) {
+                long ping = Math.min(session.getPing(), RakConstants.CC_MAXIMUM_THRESHOLD);
+                long timeout = Math.min(2 * ping + RakConstants.CC_ADDITIONAL_VARIANCE, RakConstants.CC_MAXIMUM_THRESHOLD);
+                long deadline = datagram.getSendTime() + timeout;
+                if (deadline > datagram.getNextSend()) datagram.setNextSend(deadline);
+            }
+            ctx.write(message, promise);
+        }
+    }
+
     private static void closeQuietly(Channel channel) {
         if (channel != null) {
             channel.close().awaitUninterruptibly();
@@ -166,6 +207,23 @@ public class RakNetInterface implements AdvancedSourceInterface {
     @Override
     public void setNetwork(Network network) {
         this.network = network;
+    }
+
+    /**
+     * 底层 UDP 监听 channel（RakServerChannel 的 parent，IPv4 在前、IPv6 监听存在时在后），
+     * 供 NetherNet 共用端口时挂中继分流器。
+     * The raw UDP listener channels (the RakServerChannel parents, IPv4 first, then the IPv6
+     * listener when present), for the NetherNet relay to hook its demultiplexer onto.
+     */
+    public List<Channel> getDatagramChannels() {
+        List<Channel> channels = new ArrayList<>(2);
+        if (this.channel != null && this.channel.parent() != null) {
+            channels.add(this.channel.parent());
+        }
+        if (this.ipv6Channel != null && this.ipv6Channel.parent() != null) {
+            channels.add(this.ipv6Channel.parent());
+        }
+        return channels;
     }
 
     @Override
@@ -201,6 +259,7 @@ public class RakNetInterface implements AdvancedSourceInterface {
             }
         }
 
+        List<RakNetPlayerSession> activeSessions = new ArrayList<>(this.sessions.size());
         Iterator<RakNetPlayerSession> iterator = this.sessions.values().iterator();
         while (iterator.hasNext()) {
             RakNetPlayerSession nukkitSession = iterator.next();
@@ -216,10 +275,32 @@ public class RakNetInterface implements AdvancedSourceInterface {
                 this.clearProxyProtocolMapping(nukkitSession);
                 iterator.remove();
             } else {
-                nukkitSession.serverTick();
+                activeSessions.add(nukkitSession);
             }
         }
+        this.drainInboundFairly(activeSessions);
         return true;
+    }
+
+    void drainInboundFairly(List<RakNetPlayerSession> activeSessions) {
+        if (activeSessions.isEmpty()) {
+            this.inboundRoundRobinCursor = 0;
+            return;
+        }
+        int size = activeSessions.size();
+        int start = Math.floorMod(this.inboundRoundRobinCursor, size);
+        int remainingPackets = MAX_INBOUND_PACKETS_PER_INTERFACE_TICK;
+        long remainingBytes = MAX_INBOUND_BYTES_PER_INTERFACE_TICK;
+        int visited = 0;
+        while (visited < size && remainingPackets > 0 && remainingBytes > 0L) {
+            RakNetPlayerSession nukkitSession = activeSessions.get((start + visited) % size);
+            RakNetPlayerSession.InboundDrain drained =
+                    nukkitSession.serverTick(remainingPackets, remainingBytes);
+            remainingPackets -= drained.packets();
+            remainingBytes -= drained.bytes();
+            visited++;
+        }
+        this.inboundRoundRobinCursor = (start + (visited < size ? visited : 1)) % size;
     }
 
     public void queueSessionForPlayerCreation(RakNetPlayerSession session) {

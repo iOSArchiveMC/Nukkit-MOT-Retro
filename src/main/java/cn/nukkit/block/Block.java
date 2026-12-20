@@ -1,6 +1,7 @@
 package cn.nukkit.block;
 
 import cn.nukkit.AdventureSettings;
+import cn.nukkit.GameVersion;
 import cn.nukkit.Player;
 import cn.nukkit.Server;
 import cn.nukkit.block.custom.CustomBlockManager;
@@ -31,6 +32,8 @@ import lombok.extern.log4j.Log4j2;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.lang.reflect.Constructor;
 import java.util.List;
 import java.util.Objects;
@@ -73,9 +76,43 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
     @SuppressWarnings("unchecked")
     private static Int2ObjectOpenHashMap<Block>[] statePrototypes = null;
     private static Object[] statePrototypeLocks = null;
+    private static Block[][] fastStatePrototypes = null;
+    // Legacy data values stay below 505 outside the cobblestone wall family, so 512 covers every
+    // directly indexable state without reserving a DATA_SIZE-entry row per id.
+    private static final int FAST_META_LIMIT = 512;
+    private static final VarHandle STATE_PROTOTYPE_ROWS = MethodHandles.arrayElementVarHandle(Block[][].class);
+    private static final VarHandle STATE_PROTOTYPE_ELEMENTS = MethodHandles.arrayElementVarHandle(Block[].class);
+    private static final Block UNSUPPORTED_STATE_PROTOTYPE = new BlockUnknown(-1);
+
+    // ID-level jump semantics, built lazily after init(). Two two-bit fields per id:
+    // solidity and passability, each YES / NO / UNKNOWN; plus one FLOWABLE bit.
+    private static final int JUMP_SOLID_YES = 1;
+    private static final int JUMP_SOLID_NO = 2;
+    private static final int JUMP_PASS_YES = 4;
+    private static final int JUMP_PASS_NO = 8;
+    private static final int JUMP_FLOWABLE = 16;
+    private static volatile byte[] jumpSemantics;
+
+    public static final BlockLayer LAYER_NORMAL = BlockLayer.NORMAL;
+    public static final BlockLayer LAYER_WATERLOGGED = BlockLayer.WATERLOGGED;
 
     public AxisAlignedBB boundingBox = null;
     public int layer = 0;
+
+    /**
+     * 自定义存储层可能没有对应的枚举值，透传层号时请使用 {@link #layer}。
+     * <p>
+     * Custom storage layers may have no enum value. Use {@link #layer} to forward the raw index.
+     *
+     * @throws IllegalArgumentException if the layer is not represented by {@link BlockLayer}
+     */
+    public BlockLayer getLayer() {
+        return BlockLayer.fromOrdinal(this.layer);
+    }
+
+    public void setLayer(BlockLayer layer) {
+        this.layer = layer.ordinal();
+    }
 
     /**
      * A commonly used block face pattern
@@ -98,6 +135,7 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
             metaConstructors = new Constructor[MAX_BLOCK_ID];
             statePrototypes = new Int2ObjectOpenHashMap[MAX_BLOCK_ID];
             statePrototypeLocks = new Object[MAX_BLOCK_ID];
+            fastStatePrototypes = new Block[MAX_BLOCK_ID][];
 
             Blocks.init();
 
@@ -153,7 +191,137 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
                     lightFilter[id] = 1;
                 }
             });
+
+            // Build now, not on the first mob tick: the reflection scan costs tens of ms once.
+            buildJumpSemantics();
         }
+    }
+
+    /**
+     * 判断 id 的方块是否固体（ID 级快速路径，不物化 Block）。
+     * <p>
+     * Whether the block with this id is solid, without materialising a Block. Returns
+     * {@code 1} / {@code 0} only when the id's class inherits the base implementations
+     * (then the answer is meta-independent); ids whose class overrides {@code isSolid()}
+     * — e.g. snow layers, whose solidity depends on the layer count — return {@code -1}
+     * and the caller must materialise. Also {@code -1} before {@link #init()} or for
+     * unregistered / custom ids.
+     */
+    public static int solidState(int id) {
+        if (id == AIR) {
+            // BlockAir overrides isSolid() (to false); air is nonetheless always answerable.
+            return 0;
+        }
+        byte[] flags = jumpSemantics;
+        if (flags == null) {
+            flags = buildJumpSemantics();
+            if (flags == null) {
+                return -1;
+            }
+        }
+        if (id < 0 || id >= flags.length) {
+            return -1;
+        }
+        int flag = flags[id];
+        return (flag & JUMP_SOLID_YES) != 0 ? 1 : (flag & JUMP_SOLID_NO) != 0 ? 0 : -1;
+    }
+
+    /**
+     * 判断 id 的方块是否可穿过（ID 级快速路径，不物化 Block）。
+     * <p>
+     * Whether the block with this id can be passed through, without materialising a
+     * Block. Same contract as {@link #solidState(int)}: {@code -1} means the class
+     * overrides {@code canPassThrough()} (meta-dependent, e.g. snow layers) or is
+     * unknown, and the caller must materialise.
+     */
+    public static int passableState(int id) {
+        if (id == AIR) {
+            // BlockAir overrides canPassThrough() (to true); air is nonetheless always answerable.
+            return 1;
+        }
+        byte[] flags = jumpSemantics;
+        if (flags == null) {
+            flags = buildJumpSemantics();
+            if (flags == null) {
+                return -1;
+            }
+        }
+        if (id < 0 || id >= flags.length) {
+            return -1;
+        }
+        int flag = flags[id];
+        return (flag & JUMP_PASS_YES) != 0 ? 1 : (flag & JUMP_PASS_NO) != 0 ? 0 : -1;
+    }
+
+    /**
+     * 判断 id 的方块是否 {@link BlockFlowable}（类注册固定，无 meta 风险）。
+     * <p>
+     * Whether the block with this id materialises as a {@link BlockFlowable}. The id-to-class
+     * registration is fixed, so unlike {@link #solidState(int)} this never returns "unknown":
+     * unregistered or custom ids are simply not flowable.
+     */
+    public static boolean isFlowableId(int id) {
+        byte[] flags = jumpSemantics;
+        if (flags == null) {
+            flags = buildJumpSemantics();
+        }
+        if (flags == null || id < 0 || id >= flags.length) {
+            return false;
+        }
+        return (flags[id] & JUMP_FLOWABLE) != 0;
+    }
+
+    private static byte[] buildJumpSemantics() {
+        @SuppressWarnings("rawtypes")
+        Class[] list = Block.list;
+        if (list == null) {
+            return null;
+        }
+        byte[] flags = new byte[list.length];
+        for (int id = 0; id < list.length; id++) {
+            Class<?> clazz = list[id];
+            byte flag = 0;
+            if (clazz == null) {
+                continue; // unregistered ids keep both fields empty = UNKNOWN
+            }
+            try {
+                boolean solidOverridden = declaresOverride(clazz, "isSolid");
+                boolean passOverridden = declaresOverride(clazz, "canPassThrough");
+                if (!solidOverridden || !passOverridden) {
+                    Block prototype = Block.get(id);
+                    if (prototype == null || prototype instanceof BlockUnknown) {
+                        flags[id] = 0;
+                        continue;
+                    }
+                    if (!solidOverridden) {
+                        flag |= prototype.isSolid() ? JUMP_SOLID_YES : JUMP_SOLID_NO;
+                    }
+                    if (!passOverridden) {
+                        flag |= prototype.canPassThrough() ? JUMP_PASS_YES : JUMP_PASS_NO;
+                    }
+                }
+            } catch (Throwable ignored) {
+                flag = 0;
+            }
+            if (BlockFlowable.class.isAssignableFrom(clazz)) {
+                flag |= JUMP_FLOWABLE;
+            }
+            flags[id] = flag;
+        }
+        jumpSemantics = flags;
+        return flags;
+    }
+
+    /** Whether {@code start} or any class below {@code Block} in its hierarchy declares a no-arg method with this name. */
+    private static boolean declaresOverride(Class<?> start, String name) {
+        for (Class<?> c = start; c != null && c != Block.class; c = c.getSuperclass()) {
+            for (java.lang.reflect.Method method : c.getDeclaredMethods()) {
+                if (method.getName().equals(name) && method.getParameterCount() == 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -209,6 +377,39 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
         Int2ObjectOpenHashMap<Block> prototypes = statePrototypes[id];
         if (prototypes == null) {
             return defaultBlock;
+        }
+
+        if (meta >= 0 && meta < FAST_META_LIMIT) {
+            Block[] fastPrototypes = (Block[]) STATE_PROTOTYPE_ROWS.getAcquire(fastStatePrototypes, id);
+            if (fastPrototypes != null) {
+                Block cached = (Block) STATE_PROTOTYPE_ELEMENTS.getAcquire(fastPrototypes, meta);
+                if (cached != null) {
+                    return cached == UNSUPPORTED_STATE_PROTOTYPE ? null : cached;
+                }
+            }
+
+            synchronized (statePrototypeLocks[id]) {
+                fastPrototypes = (Block[]) STATE_PROTOTYPE_ROWS.getAcquire(fastStatePrototypes, id);
+                if (fastPrototypes == null) {
+                    fastPrototypes = new Block[FAST_META_LIMIT];
+                    STATE_PROTOTYPE_ROWS.setRelease(fastStatePrototypes, id, fastPrototypes);
+                }
+                Block cached = (Block) STATE_PROTOTYPE_ELEMENTS.getAcquire(fastPrototypes, meta);
+                if (cached == null) {
+                    cached = prototypes.get(meta);
+                    if (cached == null) {
+                        cached = instantiatePrototype(id, meta);
+                        if (cached != null) {
+                            prototypes.put(meta, cached);
+                        } else {
+                            cached = UNSUPPORTED_STATE_PROTOTYPE;
+                        }
+                    }
+                    // Each entry publishes the fully detached prototype independently of its row.
+                    STATE_PROTOTYPE_ELEMENTS.setRelease(fastPrototypes, meta, cached);
+                }
+                return cached == UNSUPPORTED_STATE_PROTOTYPE ? null : cached;
+            }
         }
 
         synchronized (statePrototypeLocks[id]) {
@@ -326,6 +527,11 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
     }
 
     @NotNull
+    public static Block get(int id, Integer meta, Position pos, BlockLayer layer) {
+        return get(id, meta, pos, layer.ordinal());
+    }
+
+    @NotNull
     public static Block get(int id, Integer meta, Position pos, int layer) {
         if (id < 0) {
             id = 255 - id;
@@ -348,8 +554,8 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
             block.y = pos.y;
             block.z = pos.z;
             block.level = pos.level;
-            block.layer = layer;
         }
+        block.layer = layer;
         return block;
     }
 
@@ -378,6 +584,11 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
     }
 
     @NotNull
+    public static Block get(int fullId, Level level, int x, int y, int z, BlockLayer layer) {
+        return get(fullId, level, x, y, z, layer.ordinal());
+    }
+
+    @NotNull
     public static Block get(int fullId, Level level, int x, int y, int z, int layer) {
         int id = fullId >> DATA_BITS;
 
@@ -398,6 +609,11 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
     @NotNull
     public static Block get(int id, int meta, Level level, int x, int y, int z) {
         return get(id, meta, level, x, y, z, 0);
+    }
+
+    @NotNull
+    public static Block get(int id, int meta, Level level, int x, int y, int z, BlockLayer layer) {
+        return get(id, meta, level, x, y, z, layer.ordinal());
     }
 
     @NotNull
@@ -426,6 +642,14 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
             return CustomBlockManager.get().getCachedLight(blockId);
         }
         return light[blockId];
+    }
+
+    public static int getBlockLight(int blockId, int meta) {
+        if (meta == 0 || blockId >= CustomBlockManager.LOWEST_CUSTOM_BLOCK_ID) {
+            return getBlockLight(blockId);
+        }
+        Block state = getOrCreatePrototype(blockId, meta);
+        return state == null ? getBlockLight(blockId) : state.getLightLevel();
     }
 
     public static int getBlockLightFilter(int blockId) {
@@ -898,6 +1122,23 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
     }
 
     public double calculateBreakTimeNotInAir(@NotNull Item item, @Nullable Player player) {
+        double seconds = this.calculateFastestLegitBreakTime(item, player);
+
+        if (player != null && player.isSubmerged() && !hasAquaAffinity0(player)) {
+            seconds *= player.hasEffect(Effect.CONDUIT_POWER) && this.getHardness() >= 0.5 ? 2.5 : 5;
+        }
+        return seconds;
+    }
+
+    /**
+     * 客户端最快合法完成挖掘的时间，不含空中/水下惩罚；仅作反快速破坏校验的下限——
+     * 这些惩罚在客户端逐刻生效，服务端只能按完成时刻回溯整体时长，计入会误拒合法挖掘。
+     * <p>
+     * Fastest legitimate mining time without the in-air/underwater penalties; only the
+     * floor for fast-break validation, where counting them (retroactive here, per tick
+     * on the client) rejects legal mining.
+     */
+    public double calculateFastestLegitBreakTime(@NotNull Item item, @Nullable Player player) {
         Objects.requireNonNull(item, "Block#calculateBreakTime(): Item can not be null");
         double seconds = 0;
         double blockHardness = this.getHardness();
@@ -911,19 +1152,15 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
 
         double speedMultiplier = 1;
         boolean hasConduitPower = false;
-        boolean hasAquaAffinity = false;
         int hasteEffectLevel = 0;
         int miningFatigueLevel = 0;
         if (player != null) {
             hasConduitPower = player.hasEffect(Effect.CONDUIT_POWER);
-            hasAquaAffinity = Optional.ofNullable(player.getInventory().getHelmet().getEnchantment(Enchantment.ID_WATER_WORKER))
-                    .map(Enchantment::getLevel).map(l -> l >= 1).orElse(false);
             hasteEffectLevel = Optional.ofNullable(player.getEffect(Effect.HASTE))
                     .map(Effect::getAmplifier).orElse(-1) + 1;
             miningFatigueLevel = Optional.ofNullable(player.getEffect(Effect.MINING_FATIGUE))
                     .map(Effect::getAmplifier).orElse(-1) + 1;
         }
-
 
         int blockId = this.getId();
 
@@ -959,14 +1196,12 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
             speedMultiplier *= Math.pow(0.3, miningFatigueLevel);
         }
 
-        seconds /= speedMultiplier;
+        return seconds / speedMultiplier;
+    }
 
-        if (player != null) {
-            if (player.isSubmerged() && !hasAquaAffinity) {
-                seconds *= hasConduitPower && blockHardness >= 0.5 ? 2.5 : 5;
-            }
-        }
-        return seconds;
+    private static boolean hasAquaAffinity0(Player player) {
+        return Optional.ofNullable(player.getInventory().getHelmet().getEnchantment(Enchantment.ID_WATER_WORKER))
+                .map(Enchantment::getLevel).map(l -> l >= 1).orElse(false);
     }
 
     public double getBreakTime(@NotNull Item item, Player player) {
@@ -1014,11 +1249,27 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
         return this.getSideAtLayer(layer, face, step);
     }
 
+    public Block getSide(BlockLayer layer, BlockFace face) {
+        return this.getSideAtLayer(layer.ordinal(), face);
+    }
+
+    public Block getSide(BlockLayer layer, BlockFace face, int step) {
+        return this.getSideAtLayer(layer.ordinal(), face, step);
+    }
+
+    public Block getSideAtLayer(BlockLayer layer, BlockFace face) {
+        return this.getSideAtLayer(layer.ordinal(), face);
+    }
+
+    public Block getSideAtLayer(BlockLayer layer, BlockFace face, int step) {
+        return this.getSideAtLayer(layer.ordinal(), face, step);
+    }
+
     public Block getSideAtLayer(int layer, BlockFace face) {
         if (this.isValid()) {
             return this.getLevel().getBlock((int) x + face.getXOffset(), (int) y + face.getYOffset(), (int) z + face.getZOffset(), layer);
         }
-        return this.getSide(face, 1);
+        return this.getSideAtLayer(layer, face, 1);
     }
 
     public Block getSideAtLayer(int layer, BlockFace face, int step) {
@@ -1074,6 +1325,10 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
         return getSide(BlockFace.UP, step);
     }
 
+    public Block up(int step, BlockLayer layer) {
+        return this.up(step, layer.ordinal());
+    }
+
     public Block up(int step, int layer) {
         return this.getSideAtLayer(layer, BlockFace.UP, step);
     }
@@ -1086,6 +1341,10 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
     @Override
     public Block down(int step) {
         return getSide(BlockFace.DOWN, step);
+    }
+
+    public Block down(int step, BlockLayer layer) {
+        return this.down(step, layer.ordinal());
     }
 
     public Block down(int step, int layer) {
@@ -1102,6 +1361,10 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
         return getSide(BlockFace.NORTH, step);
     }
 
+    public Block north(int step, BlockLayer layer) {
+        return this.north(step, layer.ordinal());
+    }
+
     public Block north(int step, int layer) {
         return this.getSideAtLayer(layer, BlockFace.NORTH, step);
     }
@@ -1114,6 +1377,10 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
     @Override
     public Block south(int step) {
         return getSide(BlockFace.SOUTH, step);
+    }
+
+    public Block south(int step, BlockLayer layer) {
+        return this.south(step, layer.ordinal());
     }
 
     public Block south(int step, int layer) {
@@ -1130,6 +1397,10 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
         return getSide(BlockFace.EAST, step);
     }
 
+    public Block east(int step, BlockLayer layer) {
+        return this.east(step, layer.ordinal());
+    }
+
     public Block east(int step, int layer) {
         return this.getSideAtLayer(layer, BlockFace.EAST, step);
     }
@@ -1144,6 +1415,10 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
         return getSide(BlockFace.WEST, step);
     }
 
+    public Block west(int step, BlockLayer layer) {
+        return this.west(step, layer.ordinal());
+    }
+
     public Block west(int step, int layer) {
         return this.getSideAtLayer(layer, BlockFace.WEST, step);
     }
@@ -1155,6 +1430,15 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
 
     public boolean collidesWithBB(AxisAlignedBB bb) {
         return collidesWithBB(bb, false);
+    }
+
+    public void addCollisionBoxesToList(AxisAlignedBB bb, List<AxisAlignedBB> collidingBoxes) {
+        if (this.collidesWithBB(bb)) {
+            AxisAlignedBB boundingBox = this.getBoundingBox();
+            if (boundingBox != null) {
+                collidingBoxes.add(boundingBox);
+            }
+        }
     }
 
     public boolean collidesWithBB(AxisAlignedBB bb, boolean collisionBB) {
@@ -1440,6 +1724,10 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
         return new ItemBlock(this, this.getDamage(), 1);
     }
 
+    public boolean isStateSupportedOn(GameVersion version) {
+        return true;
+    }
+
     public Optional<Block> firstInLayers(Predicate<Block> condition) {
         return firstInLayers(0, condition);
     }
@@ -1519,9 +1807,18 @@ public abstract class Block extends Position implements Metadatable, Cloneable, 
             return true;
         }
 
+        // Full-cube blocks that report transparent (light-filtering) but still provide a solid top face
+        // 整块但标记为透明的方块（透光），顶面仍是完整支撑面
+        // Leaves are NOT here: wiki marks their support shape empty for most attachables (torches, plates, etc.); only "everything-supporting" blocks like flower pots accept them
+        if (down instanceof BlockShulkerBox) {
+            return true;
+        }
+
         switch (down.getId()) {
             case SCAFFOLDING:
             case HOPPER_BLOCK:
+            case TINTED_GLASS:
+            case FROSTED_ICE:
                 return true;
         }
 

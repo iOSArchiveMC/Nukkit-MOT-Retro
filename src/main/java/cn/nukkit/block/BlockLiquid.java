@@ -114,7 +114,7 @@ public abstract class BlockLiquid extends BlockTransparentMeta {
 
     protected int getFlowDecay(Block block) {
         if (block.getId() != this.getId()) {
-            Block layer1 = block.getLevelBlockAtLayer(1);
+            Block layer1 = block.getLevelBlock(BlockLayer.WATERLOGGED);
             if (layer1.getId() != this.getId()) {
                 return -1;
             } else {
@@ -126,7 +126,7 @@ public abstract class BlockLiquid extends BlockTransparentMeta {
 
     protected int getEffectiveFlowDecay(Block block) {
         if (block.getId() != this.getId()) {
-            block = block.getLevelBlockAtLayer(1);
+            block = block.getLevelBlock(BlockLayer.WATERLOGGED);
             if (block.getId() != this.getId()) {
                 return -1;
             }
@@ -195,10 +195,39 @@ public abstract class BlockLiquid extends BlockTransparentMeta {
                     !this.canFlowInto(this.level.getBlock((int) this.x, (int) this.y + 1, (int) this.z + 1)) ||
                     !this.canFlowInto(this.level.getBlock((int) this.x - 1, (int) this.y + 1, (int) this.z)) ||
                     !this.canFlowInto(this.level.getBlock((int) this.x + 1, (int) this.y + 1, (int) this.z))) {
-                vector = vector.normalize().add(0, -6, 0);
+                // This exact Vector3 remains private until the final flow cache assignment.
+                // Keep normalize() divisions and its positive-zero fallback before adding gravity.
+                double fallingLengthSquared = vector.lengthSquared();
+                if (fallingLengthSquared > 0) {
+                    double fallingLength = Math.sqrt(fallingLengthSquared);
+                    vector.x /= fallingLength;
+                    vector.y /= fallingLength;
+                    vector.z /= fallingLength;
+                } else {
+                    vector.x = 0;
+                    vector.y = 0;
+                    vector.z = 0;
+                }
+                // Keep add() arithmetic, including signed zero, without its temporary vector.
+                vector.x += 0;
+                vector.y += -6;
+                vector.z += 0;
             }
         }
-        return this.flowVector = vector.normalize();
+        // This exact Vector3 is private to this calculation until the final cache assignment.
+        // Preserve normalize() arithmetic and its positive-zero result for zero/NaN length.
+        double lengthSquared = vector.lengthSquared();
+        if (lengthSquared > 0) {
+            double length = Math.sqrt(lengthSquared);
+            vector.x /= length;
+            vector.y /= length;
+            vector.z /= length;
+        } else {
+            vector.x = 0;
+            vector.y = 0;
+            vector.z = 0;
+        }
+        return this.flowVector = vector;
     }
 
     @Override
@@ -220,12 +249,12 @@ public abstract class BlockLiquid extends BlockTransparentMeta {
         if (type == Level.BLOCK_UPDATE_NORMAL) {
             this.checkForHarden();
             if (this.usesWaterLogging() && layer > 0) {
-                Block layer0 = this.level.getBlock(this, 0);
+                Block layer0 = this.level.getBlock(this, BlockLayer.NORMAL);
                 if (layer0.getId() == 0) {
-                    this.level.setBlock(this, 1, Block.get(Block.AIR), false, false);
-                    this.level.setBlock(this, 0, this, false, false);
+                    this.level.setBlock(this, layer, Block.get(Block.AIR), false, false);
+                    this.level.setBlock(this, BlockLayer.NORMAL, this, false, false);
                 } else if (layer0.getWaterloggingType() == WaterloggingType.NO_WATERLOGGING || (layer0.getWaterloggingType() == WaterloggingType.WHEN_PLACED_IN_WATER && getDamage() > 0)) {
-                    this.level.setBlock(this, 1, Block.get(Block.AIR), true, true);
+                    this.level.setBlock(this, layer, Block.get(Block.AIR), true, true);
                 }
             }
             this.level.scheduleUpdate(this, this.tickRate());
@@ -255,7 +284,7 @@ public abstract class BlockLiquid extends BlockTransparentMeta {
                     } else if (bottomBlock instanceof BlockWater && bottomBlock.getDamage() == 0) {
                         newDecay = 0;
                     } else {
-                        bottomBlock = bottomBlock.getLevelBlockAtLayer(1);
+                        bottomBlock = bottomBlock.getLevelBlock(BlockLayer.WATERLOGGED);
                         if (bottomBlock instanceof BlockWater && bottomBlock.getDamage() == 0) {
                             newDecay = 0;
                         }
@@ -293,17 +322,17 @@ public abstract class BlockLiquid extends BlockTransparentMeta {
                             adjacentDecay = decay + multiplier;
                         }
                         if (adjacentDecay < 8) {
-                            boolean[] flags = this.getOptimalFlowDirections();
-                            if (flags[0]) {
+                            int directions = this.getOptimalFlowDirections();
+                            if ((directions & 1) != 0) {
                                 this.flowIntoBlock(this.level.getBlock((int) this.x - 1, (int) this.y, (int) this.z), adjacentDecay);
                             }
-                            if (flags[1]) {
+                            if ((directions & 2) != 0) {
                                 this.flowIntoBlock(this.level.getBlock((int) this.x + 1, (int) this.y, (int) this.z), adjacentDecay);
                             }
-                            if (flags[2]) {
+                            if ((directions & 4) != 0) {
                                 this.flowIntoBlock(this.level.getBlock((int) this.x, (int) this.y, (int) this.z - 1), adjacentDecay);
                             }
-                            if (flags[3]) {
+                            if ((directions & 8) != 0) {
                                 this.flowIntoBlock(this.level.getBlock((int) this.x, (int) this.y, (int) this.z + 1), adjacentDecay);
                             }
                         }
@@ -318,7 +347,7 @@ public abstract class BlockLiquid extends BlockTransparentMeta {
     protected void flowIntoBlock(Block block, int newFlowDecay) {
         if (this.canFlowInto(block) && !(block instanceof BlockLiquid)) {
             if (this.usesWaterLogging()) {
-                Block waterlogged = block.getLevelBlockAtLayer(1);
+                Block waterlogged = block.getLevelBlock(BlockLayer.WATERLOGGED);
                 if (waterlogged instanceof BlockLiquid) {
                     return;
                 }
@@ -359,19 +388,21 @@ public abstract class BlockLiquid extends BlockTransparentMeta {
                 ++z;
             }
             long hash = Level.blockHash(x, y, z, this.level.getDimensionData());
-            if (!this.flowCostVisited.containsKey(hash)) {
+            byte status = this.flowCostVisited.getOrDefault(hash, (byte) 2);
+            // The presence check preserves extension values stored in this protected map.
+            if (status == 2 && !this.flowCostVisited.containsKey(hash)) {
                 Block blockSide = this.level.getBlock(x, y, z);
                 if (!this.canFlowInto(blockSide)) {
-                    this.flowCostVisited.put(hash, BLOCKED);
+                    status = BLOCKED;
                 } else if (usesWaterLogging()?
                         this.level.getBlock(x, y - 1, z).canWaterloggingFlowInto() :
                         this.level.getBlock(x, y - 1, z).canBeFlowedInto()) {
-                    this.flowCostVisited.put(hash, CAN_FLOW_DOWN);
+                    status = CAN_FLOW_DOWN;
                 } else {
-                    this.flowCostVisited.put(hash, CAN_FLOW);
+                    status = CAN_FLOW;
                 }
+                this.flowCostVisited.put(hash, status);
             }
-            byte status = this.flowCostVisited.get(hash);
             if (status == BLOCKED) {
                 continue;
             } else if (status == CAN_FLOW_DOWN) {
@@ -398,15 +429,12 @@ public abstract class BlockLiquid extends BlockTransparentMeta {
         return 500;
     }
 
-    private boolean[] getOptimalFlowDirections() {
-        int[] flowCost = new int[]{
-                1000,
-                1000,
-                1000,
-                1000
-        };
+    private int getOptimalFlowDirections() {
+        int minCost = Integer.MAX_VALUE;
+        int directions = 0;
         int maxCost = 4 / this.getFlowDecayPerBlock();
         for (int j = 0; j < 4; ++j) {
+            int flowCost = 1000;
             int x = (int) this.x;
             int y = (int) this.y;
             int z = (int) this.z;
@@ -426,26 +454,21 @@ public abstract class BlockLiquid extends BlockTransparentMeta {
                     this.level.getBlock(x, y - 1, z).canWaterloggingFlowInto():
                     this.level.getBlock(x, y - 1, z).canBeFlowedInto()) {
                 this.flowCostVisited.put(Level.blockHash(x, y, z, this.level.getDimensionData()), CAN_FLOW_DOWN);
-                flowCost[j] = maxCost = 0;
+                flowCost = maxCost = 0;
             } else if (maxCost > 0) {
                 this.flowCostVisited.put(Level.blockHash(x, y, z, this.level.getDimensionData()), CAN_FLOW);
-                flowCost[j] = this.calculateFlowCost(x, y, z, 1, maxCost, j ^ 0x01, j ^ 0x01);
-                maxCost = Math.min(maxCost, flowCost[j]);
+                flowCost = this.calculateFlowCost(x, y, z, 1, maxCost, j ^ 0x01, j ^ 0x01);
+                maxCost = Math.min(maxCost, flowCost);
+            }
+            if (flowCost < minCost) {
+                minCost = flowCost;
+                directions = 1 << j;
+            } else if (flowCost == minCost) {
+                directions |= 1 << j;
             }
         }
         this.flowCostVisited.clear();
-        double minCost = Double.MAX_VALUE;
-        for (int i = 0; i < 4; i++) {
-            double d = flowCost[i];
-            if (d < minCost) {
-                minCost = d;
-            }
-        }
-        boolean[] isOptimalFlowDirection = new boolean[4];
-        for (int i = 0; i < 4; ++i) {
-            isOptimalFlowDirection[i] = (flowCost[i] == minCost);
-        }
-        return isOptimalFlowDirection;
+        return directions;
     }
 
     private int getSmallestFlowDecay(Block block, int decay) {
@@ -487,7 +510,7 @@ public abstract class BlockLiquid extends BlockTransparentMeta {
             return false;
         }
         this.level.setBlock(this, event.getTo(), true, true);
-        this.level.setBlock(this, 1, Block.get(Block.AIR), true, true);
+        this.level.setBlock(this, BlockLayer.WATERLOGGED, Block.get(Block.AIR), true, true);
         this.getLevel().addLevelSoundEvent(this.add(0.5, 0.5, 0.5), LevelSoundEventPacket.SOUND_FIZZ);
         return true;
     }
@@ -495,7 +518,7 @@ public abstract class BlockLiquid extends BlockTransparentMeta {
     protected boolean canFlowInto(Block block) {
         if (this.usesWaterLogging()) {
             if (block.canWaterloggingFlowInto()) {
-                Block blockLayer1 = block.getLevelBlockAtLayer(1);
+                Block blockLayer1 = block.getLevelBlock(BlockLayer.WATERLOGGED);
                 return !(block instanceof BlockLiquid && block.getDamage() == 0) && !(blockLayer1 instanceof BlockLiquid && blockLayer1.getDamage() == 0);
             }
         }

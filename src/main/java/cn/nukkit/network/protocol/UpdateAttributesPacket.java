@@ -66,7 +66,7 @@ public class UpdateAttributesPacket extends DataPacket {
 
         this.reset();
         if (protocol < ProtocolInfo.v1_2_0) {
-            this.putEntityUniqueId(this.entityId);
+            this.putEntityRuntimeId(this.entityId);
 
             if (this.entries == null) {
                 this.putUnsignedVarInt(0);
